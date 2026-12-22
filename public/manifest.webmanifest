@@ -1,0 +1,10 @@
+{
+  "name": "Mac Chat",
+  "short_name": "Mac Chat",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff"
+}

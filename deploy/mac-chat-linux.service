@@ -1,0 +1,23 @@
+[Unit]
+Description=Mac Chat web service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=mac-chat
+Group=mac-chat
+WorkingDirectory=/opt/web-ssh/current
+Environment=HOME=/var/lib/mac-chat
+EnvironmentFile=/etc/mac-chat/service.env
+ExecStart=/opt/web-ssh/runtime/node_modules/node/bin/node --import tsx server/index.ts
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mac-chat
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
