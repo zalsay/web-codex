@@ -46,6 +46,7 @@ export class SseOutbox {
 
     const frame = `data: ${payload}\n\n`;
     const key = event.type === 'thread' || event.type === 'thread-deleted' ? `thread:${event.threadId}`
+      : event.type === 'thread-title' ? `title:${event.threadId}`
       : event.type === 'status' ? 'status' : undefined;
     if (!this.blocked && this.pending.length === 0) {
       this.write(frame);

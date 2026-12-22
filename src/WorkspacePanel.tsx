@@ -332,11 +332,9 @@ export default function WorkspacePanel({
       aria-label="侧面板"
       role={overlay ? 'dialog' : 'complementary'}
       aria-modal={overlay ? 'true' : undefined}
-      aria-labelledby="workspace-title"
       tabIndex={-1}
     >
       <header className="workspace-header">
-        <div className="workspace-heading"><span id="workspace-title">侧面板</span><button ref={closeButtonRef} className="icon-button workspace-close" type="button" aria-label="关闭侧面板" title="关闭侧面板" onClick={onClose}><X size={18} /></button></div>
         <div className="workspace-tabs" role="tablist" aria-label="侧面板内容" onKeyDown={(event) => {
           const current = event.target instanceof HTMLElement ? event.target.dataset.workspaceTab as PanelTab | undefined : undefined;
           if (!current) return;
@@ -355,6 +353,7 @@ export default function WorkspacePanel({
           <button ref={(element) => { tabButtonRefs.current.side = element; }} type="button" id="workspace-side-tab" data-workspace-tab="side" role="tab" tabIndex={tab === 'side' ? 0 : -1} aria-selected={tab === 'side'} aria-controls="workspace-side-panel" className={tab === 'side' ? 'is-selected' : ''} onClick={() => setTab('side')}><ChatCircleDots size={16} />侧边聊天</button>
           <button ref={(element) => { tabButtonRefs.current.files = element; }} type="button" id="workspace-files-tab" data-workspace-tab="files" role="tab" tabIndex={tab === 'files' ? 0 : -1} aria-selected={tab === 'files'} aria-controls="workspace-files-panel" className={tab === 'files' ? 'is-selected' : ''} onClick={() => setTab('files')}><FolderSimple size={16} />文件</button>
         </div>
+        <button ref={closeButtonRef} className="icon-button workspace-close" type="button" aria-label="关闭侧面板" title="关闭侧面板" onClick={onClose}><X size={18} /></button>
       </header>
 
       <section id="workspace-side-panel" className="workspace-content side-chat" role="tabpanel" aria-labelledby="workspace-side-tab" hidden={tab !== 'side'}>
@@ -363,10 +362,6 @@ export default function WorkspacePanel({
 
       <section id="workspace-files-panel" className="workspace-content workspace-files-content" role="tabpanel" aria-labelledby="workspace-files-tab" hidden={tab !== 'files'}>
         {!selectedId || !selectedThread ? <div className="workspace-empty-state">请先在主窗口选择并加载一个会话，再查看它的工作区文件。</div> : filesUnavailable ? <div className="workspace-empty-state">文件树只支持本机 Codex 连接。当前 SSH 连接不会读取 Web 主机上的文件。</div> : !status?.connected ? <div className="workspace-empty-state">Mac 未连接。重新连接后即可浏览当前会话的工作区。</div> : <>
-          <div className="workspace-files-toolbar">
-            <div className="workspace-root-heading"><span>工作区</span><strong title={selectedThread.cwd}>{selectedThread.cwd || '当前会话目录'}</strong></div>
-            <button type="button" className="icon-button workspace-refresh" aria-label="刷新文件树" title="刷新文件树" onClick={refreshFiles} disabled={!fileSessionReady}><ArrowClockwise size={17} /></button>
-          </div>
           {fileSessionReady && <div className="workspace-files-body">
             {currentFile ? <div className="workspace-file-preview">
               <div className="workspace-file-head"><button type="button" className="workspace-back-button" onClick={() => { setFilePreview(null); setFileError(''); }}><ArrowLeft size={15} />文件树</button><span title={currentFile.path}>{currentFile.path}</span></div>
@@ -381,6 +376,7 @@ export default function WorkspacePanel({
               {!rootDirectory && <p className="workspace-empty-note">打开“文件”页签后读取工作区。</p>}
             </>}
           </div>}
+          <button type="button" className="icon-button workspace-refresh" aria-label="刷新文件树" title="刷新文件树" onClick={refreshFiles} disabled={!fileSessionReady}><ArrowClockwise size={17} /></button>
         </>}
       </section>
       {handle}

@@ -299,7 +299,7 @@ function setupFetch() {
     configurable: true,
     value: async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      const route = url.startsWith('/codex/') ? url.slice('/codex'.length) : url;
+      const route = url.replace(/^\/(?:u22-)?codex(?=\/)/, '');
       const method = init?.method || 'GET';
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
       requests.push({ url, method, body, rawBody: init?.body, headers: init?.headers, credentials: init?.credentials, signal: init?.signal });
@@ -342,6 +342,7 @@ function setupFetch() {
       }
       if (route.startsWith('/api/attachments/') && method === 'DELETE') return response({ ok: true });
       if (/^\/api\/threads\/[^/]+$/.test(route) && method === 'DELETE') return threadDeleteHandler ? threadDeleteHandler() : response({ ok: true });
+      if (/^\/api\/threads\/[^/]+$/.test(route) && method === 'PATCH') return response({ title: body?.title });
       if (route.startsWith('/api/threads/') && method === 'GET') return threadDetailHandler ? threadDetailHandler(route) : threadDetail ? response(threadDetail) : response({ error: 'not found' }, 404);
       if (route.endsWith('/messages') && method === 'POST') return messagePostHandler ? messagePostHandler() : messagePostStatus === 200 ? response({ turnId: 'turn-1' }) : response({ error: 'message rejected' }, messagePostStatus);
       if (route.endsWith('/queue') && method === 'POST') return response(queuePayload || { queuedMessage: { id: 'queue-1', text: body?.text || '', mode: body?.mode || 'full-access', status: 'queued', createdAt: Date.now() } });
@@ -452,7 +453,7 @@ test('API, stream, and attachment requests stay inside a stripped reverse-proxy 
   render(<App />);
   await screen.findByRole('heading', { name: /今天想在 Mac 上/ });
 
-  assert.equal(FakeEventSource.latest?.url, '/codex/api/events');
+  await waitFor(() => assert.equal(FakeEventSource.latest?.url, '/codex/api/events'));
   assert.ok(requests.length > 0);
   assert.ok(requests.every((request) => request.url.startsWith('/codex/api/')), `unexpected unprefixed requests: ${requests.map((request) => request.url).join(', ')}`);
   assert.ok(requests.every((request) => request.credentials === 'same-origin'), 'API requests retain same-origin cookie behavior');
@@ -529,6 +530,44 @@ test('theme bootstrap runs before React and the preference survives login, new c
   await screen.findByLabelText('访问令牌');
   assert.equal(dom.window.document.documentElement.dataset.theme, 'dark', 'a fresh app mount restores the saved theme');
   assert.ok(screen.getByRole('button', { name: '切换到浅色主题' }), 'the login screen retains its quick toggle');
+});
+
+test('the display name updates the page, survives remount, and is scoped to the web entry', async () => {
+  const portalUrl = 'https://chat.example.test/u22-codex/';
+  const name = '团队 Codex 工作台';
+  dom.reconfigure({ url: portalUrl });
+
+  const first = render(<App />);
+  await screen.findByRole('button', { name: 'Mac Chat' });
+  fireEvent.click(screen.getByRole('button', { name: '连接与设置' }));
+  const settings = screen.getByRole('dialog', { name: '连接与设置' });
+  fireEvent.change(within(settings).getByLabelText('显示名称'), { target: { value: ` ${name} ` } });
+  assert.ok(within(settings).getByText(name, { exact: true }));
+  assert.equal(document.title, name);
+  fireEvent.click(within(settings).getByRole('button', { name: '关闭设置' }));
+  assert.ok(screen.getByRole('button', { name }));
+  first.unmount();
+
+  dom.reconfigure({ url: 'https://chat.example.test/codex/' });
+  const otherEntry = render(<App />);
+  await screen.findByRole('button', { name: 'Mac Chat' });
+  otherEntry.unmount();
+
+  dom.reconfigure({ url: portalUrl });
+  const restored = render(<App />);
+  await screen.findByRole('button', { name });
+  assert.equal(document.title, name);
+  fireEvent.click(screen.getByRole('button', { name: '连接与设置' }));
+  const input = screen.getByLabelText<HTMLInputElement>('显示名称');
+  assert.equal(input.value, name);
+  fireEvent.change(input, { target: { value: '' } });
+  assert.equal(document.title, 'Mac Chat');
+  fireEvent.click(screen.getByRole('button', { name: '关闭设置' }));
+  assert.ok(screen.getByRole('button', { name: 'Mac Chat' }));
+  restored.unmount();
+
+  render(<App />);
+  await screen.findByRole('button', { name: 'Mac Chat' });
 });
 
 test('system mode follows live preference changes and manual settings stop listening', async () => {
@@ -639,6 +678,31 @@ test('ordinary sends immediately render a conversation bubble and attachment whi
   assert.ok(screen.getByRole('button', { name: '加入队列' }), 'the active-turn queue action remains available');
 });
 
+test('main conversation width changes by dragging or keyboard and persists after remount', async () => {
+  await openDirectConversation([{ id: 'reply', role: 'assistant', text: '一条消息' }]);
+  const grip = () => screen.getByRole('separator', { name: '调整聊天气泡宽度' });
+  const value = () => Number(grip().getAttribute('aria-valuenow'));
+  const original = value();
+  fireEvent(grip(), historyPointer('pointerdown', 1000, 250, 'mouse'));
+  fireEvent(grip(), historyPointer('pointermove', 940, 250, 'mouse'));
+  assert.equal(value(), original - 120);
+  fireEvent(grip(), historyPointer('pointercancel', 940, 250, 'mouse'));
+  assert.equal(value(), original);
+
+  fireEvent(grip(), historyPointer('pointerdown', 1000, 250, 'mouse'));
+  fireEvent(grip(), historyPointer('pointerup', 940, 250, 'mouse'));
+  assert.equal(value(), original - 120);
+  fireEvent.keyDown(grip(), { key: 'ArrowRight' });
+  assert.equal(value(), original - 96);
+  assert.equal(grip().closest<HTMLElement>('.conversation-frame')?.style.getPropertyValue('--main-message-width'), `${original - 96}px`);
+
+  cleanup();
+  await openDirectConversation();
+  assert.equal(value(), original - 96);
+  fireEvent.doubleClick(grip());
+  assert.equal(value(), original);
+});
+
 test('main conversation shows all saved messages up to ten and keeps the latest ten while live snapshots advance', async () => {
   for (const count of [4, 10]) {
     const messages = Array.from({ length: count }, (_, index) => ({ id: `history-${index}`, role: 'user' as const, text: `历史消息 ${index}` }));
@@ -675,7 +739,7 @@ test('main conversation shows all saved messages up to ten and keeps the latest 
   await act(async () => { FakeEventSource.latest!.emit({ type: 'thread', threadId: 'direct-thread', thread: appendedSnapshot }); });
   assert.deepEqual([...log.querySelectorAll('.user-message:not(.pending-message)')].map((item) => item.textContent), originalMessages.slice(-9).map((message) => message.text), 'an appended latest message rolls the oldest saved message out of view');
   assert.ok(screen.getByText('实时回答片段'), 'the appended streaming message is visible');
-  assert.ok(screen.getByText('Codex 正在 Mac 上工作…'), 'active-turn status remains visible outside the saved-history slice');
+  assert.ok(screen.getByText('Codex 正在工作…'), 'active-turn status remains visible outside the saved-history slice');
   assert.ok(log.querySelector('.pending-message'), 'the optimistic submission remains visible after a live snapshot');
 
   const deltaMessages = [...appendedMessages.slice(0, -1), { ...appendedMessages.at(-1)!, text: '实时回答片段已更新' }];
@@ -2687,6 +2751,13 @@ test('mobile history allows only one open row and closes it with outside tap, Es
   fireEvent.keyDown(deleteA, { key: 'Escape' });
   await waitFor(() => assert.equal(dom.window.document.querySelectorAll('.thread-row.is-open').length, 0));
   assert.equal(deleteA.tabIndex, -1, 'closed action is removed from keyboard navigation');
+  fireEvent.keyDown(rows[0]!, { key: 'ArrowRight' });
+  fireEvent.click(screen.getByRole('button', { name: '重命名会话 打开 A' }));
+  const name = screen.getByRole('textbox', { name: '会话名称' });
+  assert.equal(document.activeElement, name);
+  fireEvent.keyDown(name, { key: 'Escape' });
+  assert.ok(screen.getByRole('dialog', { name: '对话历史' }));
+  assert.equal(requests.filter((request) => request.method === 'PATCH').length, 0);
 });
 
 test('desktop history delete is a separate accessible button and cancel neither deletes nor selects', async () => {
@@ -2744,7 +2815,34 @@ test('desktop delete confirms the exact id, disables while pending, and removes 
   assert.deepEqual(requests.filter((request) => request.method === 'DELETE').map((request) => request.url), [deleteUrl]);
 });
 
-test('desktop hover and focus swap the time for an icon without affecting mobile swipe layout', () => {
+test('a renamed conversation updates the sidebar and current header without reselecting it', async () => {
+  await openDirectConversation();
+  const row = document.querySelector<HTMLElement>('[data-thread-id="direct-thread"]')!;
+  const title = '研发 · 回归检查';
+  const previousTitle = row.querySelector('.thread-title-main')?.textContent;
+  fireEvent.click(within(row).getByRole('button', { name: /重命名会话/ }));
+  const field = within(row).getByRole<HTMLInputElement>('textbox', { name: '会话名称' });
+  assert.equal(field.value, previousTitle);
+  assert.equal(document.activeElement, field);
+  fireEvent.change(field, { target: { value: '   ' } });
+  assert.equal(within(row).getByRole<HTMLButtonElement>('button', { name: '保存会话名称' }).disabled, true);
+  fireEvent.keyDown(field, { key: 'Escape' });
+  assert.equal(requests.filter((request) => request.method === 'PATCH').length, 0);
+
+  fireEvent.keyDown(row.querySelector('.thread-item')!, { key: 'F2' });
+  fireEvent.change(within(row).getByRole('textbox', { name: '会话名称' }), { target: { value: ` ${title} ` } });
+  fireEvent.click(within(row).getByRole('button', { name: '保存会话名称' }));
+  await waitFor(() => assert.equal(row.querySelector('.thread-title-main')?.textContent, title));
+  assert.equal(document.querySelector('.topbar-title-text')?.textContent, title);
+  assert.equal(document.activeElement, row.querySelector('.thread-item'));
+  assert.deepEqual(requests.filter((request) => request.method === 'PATCH').map(({ url, body }) => ({ url, body })), [
+    { url: '/api/threads/direct-thread', body: { title } },
+  ]);
+  await act(async () => { FakeEventSource.latest!.emit({ type: 'thread-title', threadId: 'direct-thread', title: '来自另一窗口' }); });
+  assert.equal(document.querySelector('.topbar-title-text')?.textContent, '来自另一窗口');
+});
+
+test('desktop hover and focus swap the time for controls without affecting mobile swipe layout', () => {
   const desktopStyles = extractCssBlock(responsiveStyles, '@media (min-width: 960px)');
   const hoverStyles = extractCssBlock(responsiveStyles, '@media (min-width: 960px) and (hover: hover)');
   const mobileStyles = responsiveStyles.slice(responsiveStyles.lastIndexOf('@media (max-width: 959px)'));
@@ -2754,7 +2852,7 @@ test('desktop hover and focus swap the time for an icon without affecting mobile
   assert.match(desktopStyles, /\.thread-row:focus-within \.thread-item time \{ opacity: 0; \}/);
   assert.match(desktopStyles, /\.thread-row\.is-deleting \.thread-item time \{ opacity: 0; \}/, 'the pending spinner keeps the time hidden after hover ends');
   assert.match(responsiveStyles, /\.thread-desktop-delete \{[^}]*position: absolute;[^}]*width: 28px; height: 28px;[^}]*opacity: 0; pointer-events: none;/);
-  assert.match(mobileStyles, /\.thread-desktop-delete \{ display: none; \}/, 'below 960px only the existing mobile swipe action remains');
+  assert.match(mobileStyles, /\.thread-desktop-rename, \.thread-desktop-delete \{ display: none; \}/, 'below 960px rename and delete use the mobile swipe action');
 });
 
 test('Web delete confirmation traps focus and every dismissal is non-destructive', async () => {
@@ -3009,7 +3107,10 @@ test('workspace files load lazily, render source as text, and cancel pending rea
   fireEvent.click(screen.getByRole('button', { name: '打开侧面板' }));
   assert.equal(requests.filter((request) => /\/files(?:\?|$)/.test(request.url)).length, 0, 'opening the chat panel alone does not enumerate files');
   fireEvent.click(await screen.findByRole('tab', { name: '文件' }));
-  await screen.findByRole('button', { name: 'src' });
+  const rootDirectory = await screen.findByRole('button', { name: 'src' });
+  const filesPanel = screen.getByRole('tabpanel', { name: '文件' });
+  assert.ok(filesPanel.firstElementChild?.contains(rootDirectory));
+  assert.equal(filesPanel.lastElementChild, within(filesPanel).getByRole('button', { name: '刷新文件树' }));
   assert.equal(requests.filter((request) => /\/files(?:\?|$)/.test(request.url)).length, 1, 'the root directory loads only after opening the Files tab');
   fireEvent.click(screen.getByRole('button', { name: 'src' }));
   await screen.findByRole('button', { name: 'danger.html' });
@@ -3050,6 +3151,8 @@ test('side chat sends and follows up independently while the main turn runs', as
   fireEvent.click(screen.getByRole('button', { name: '打开侧面板' }));
   fireEvent.click(screen.getByRole('tab', { name: '侧边聊天' }));
   const input = () => screen.getByLabelText('侧边聊天消息输入') as HTMLTextAreaElement;
+  const sidePanel = screen.getByRole('tabpanel', { name: '侧边聊天' });
+  assert.equal(sidePanel.firstElementChild, within(sidePanel).getByRole('log', { name: '侧边聊天消息' }));
   assert.equal(requests.filter((r) => r.method === 'POST').length, 0);
   fireEvent.change(input(), { target: { value: '侧边问题' } });
   fireEvent.click(screen.getByRole('button', { name: '发送侧边消息' }));
@@ -3061,6 +3164,8 @@ test('side chat sends and follows up independently while the main turn runs', as
   assert.equal(requests.find((r) => r.url === '/api/threads/direct-thread/fork')?.body?.mode, 'full-access');
   assert.equal(posts()[0]?.body?.mode, 'full-access');
   assert.ok(screen.getByText('继承的主对话'));
+  assert.equal(screen.getByRole('button', { name: '新建侧边聊天' }).closest('form'), input().form);
+  assert.equal(screen.getByRole('button', { name: '在主窗口继续' }).closest('form'), input().form);
   assert.equal(screen.queryByRole('tab', { name: '聊天' }), null);
   assert.equal(requests.filter((r) => r.url === '/api/threads' && r.method === 'POST').length, 0);
   const side = detail('new-thread', [{ id: 'user', role: 'user', text: '侧边问题' }, { id: 'answer', role: 'assistant', text: '侧边回答' }]);
@@ -3164,16 +3269,19 @@ test('workspace overlay traps focus, navigates tabs, excludes other surfaces, an
   assert.equal(dom.window.document.querySelector('.chat-panel')?.hasAttribute('inert'), true, 'the background chat is inert while the workspace drawer is modal');
   assert.equal(dom.window.document.querySelector('.sidebar')?.hasAttribute('inert'), true, 'the history surface is inert while the workspace drawer is modal');
   const visiblePanelFocusables = [...panel.querySelectorAll<HTMLElement>('button:not(:disabled), select:not(:disabled), input:not(:disabled), textarea:not(:disabled), summary, a[href], [tabindex]:not([tabindex="-1"])')]
-    .filter((element) => !element.hidden && !element.closest('[hidden], [inert]') && element.getAttribute('aria-hidden') !== 'true');
+    .filter((element) => element.tabIndex >= 0 && !element.hidden && !element.closest('[hidden], [inert]') && element.getAttribute('aria-hidden') !== 'true');
   const closeButton = screen.getByRole('button', { name: '关闭侧面板' });
-  closeButton.focus();
+  assert.equal(dom.window.document.activeElement, closeButton, 'the overlay opens with focus on its close control');
+  const chatTab = screen.getByRole('tab', { name: '侧边聊天' });
+  const filesTab = screen.getByRole('tab', { name: '文件' });
+  const header = panel.querySelector('header')!;
+  assert.equal(within(header).queryByText('侧面板'), null);
+  assert.equal(closeButton.parentElement, within(header).getByRole('tablist').parentElement);
+  chatTab.focus();
   fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
   assert.equal(dom.window.document.activeElement === visiblePanelFocusables.at(-1), true, 'Shift+Tab wraps from the first panel item to the last');
   fireEvent.keyDown(window, { key: 'Tab' });
-  assert.equal(dom.window.document.activeElement === closeButton, true, 'Tab wraps from the last panel item to the first');
-  const chatTab = screen.getByRole('tab', { name: '侧边聊天' });
-  const filesTab = screen.getByRole('tab', { name: '文件' });
-  chatTab.focus();
+  assert.equal(dom.window.document.activeElement === chatTab, true, 'Tab wraps from the last panel item to the active tab');
   fireEvent.keyDown(chatTab, { key: 'ArrowRight' });
   assert.equal(dom.window.document.activeElement === filesTab, true, 'ArrowRight focuses the Files tab');
   assert.equal(filesTab.getAttribute('aria-selected'), 'true');
@@ -3447,6 +3555,13 @@ test('a turn groups commands and file changes in one disclosure across progress,
   assert.equal(screen.getByText('4 项 · 正在运行').closest('details'), group);
   assert.equal(group.open, true);
   assert.equal(screen.getByText('second-file.txt').closest('details'), group);
+  const collapse = within(group).getByRole('button', { name: '收起思考过程' });
+  assert.equal(collapse.parentElement?.lastElementChild, collapse);
+  fireEvent.click(collapse);
+  assert.equal(group.open, false);
+  assert.equal(document.activeElement, group.querySelector('summary'));
+  fireEvent.click(summary);
+  assert.equal(group.open, true);
 });
 
 test('a round with only a file change still has a thought process disclosure', async () => {

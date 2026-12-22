@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { InitializationError, JsonRpcPeer, NO_RPC_RESPONSE, ProcessExitError, ProcessSpawnError, RpcError, RpcTransportError, SharedCodexConnectionError, connectCodex, type ChildFactory, type ChildLike, type RpcMessage } from './rpc.js';
 import type { ServerConfig } from './config.js';
 import type { StagedAttachment } from './attachment-store.js';
-import { isReconnectProgress, isTurnActivity } from '../shared/protocol.js';
+import { isReconnectProgress, isTurnActivity, MAX_THREAD_TITLE_LENGTH } from '../shared/protocol.js';
 import { DEFAULT_PERMISSION_MODE, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, type Approval, type ChatMessage, type ConnectionStatus, type ModelOption, type PermissionMode, type QueuedMessage, type ServerEvent, type ServiceTierForTurn, type ThreadDetail, type ThreadList, type ThreadStatusList, type ThreadStatusSummary, type ThreadSummary, type UploadedAttachment } from '../shared/protocol.js';
 import { appendDisplayText, enforceDisplayLimits, HISTORY_NOTICE_ID, limitDisplayText, markHistoryOmitted, MAX_THREAD_MESSAGES, TEXT_TRUNCATION_NOTICE, turnActivitySummary, webThreadSnapshot } from './display-limits.js';
 
@@ -436,6 +436,35 @@ export class CodexBridge extends EventEmitter {
     this.sidebarStatusSnapshots.set(threadId, snapshot);
     while (this.sidebarStatusSnapshots.size > MAX_SIDEBAR_STATUS_CACHE) this.sidebarStatusSnapshots.delete(this.sidebarStatusSnapshots.keys().next().value!);
     return { ...snapshot };
+  }
+
+  async renameThread(threadId: string, value: unknown): Promise<{ title: string }> {
+    this.assertId(threadId, 'thread id');
+    const title = typeof value === 'string' ? value.trim() : '';
+    if (!title || title.length > MAX_THREAD_TITLE_LENGTH || /[\p{Cc}\u2028\u2029]/u.test(title)) {
+      throw Object.assign(new Error(`请输入 1–${MAX_THREAD_TITLE_LENGTH} 字的单行会话名称。`), { statusCode: 400 });
+    }
+    this.assertThreadAvailable(threadId);
+    const peer = this.rpc();
+    const generation = this.connectionGeneration;
+    try {
+      await peer.request('thread/name/set', { threadId, name: title });
+    } catch (error) {
+      if (error instanceof RpcError && error.code === -32601) {
+        throw Object.assign(new Error('当前 Codex 版本不支持重命名会话。'), { statusCode: 409 });
+      }
+      throw error;
+    }
+    this.assertCurrentConnection(peer, generation);
+    this.assertThreadAvailable(threadId);
+    this.updateThreadTitle(threadId, title);
+    return { title };
+  }
+
+  private updateThreadTitle(threadId: string, title: string): void {
+    const thread = this.threads.get(threadId);
+    if (thread) thread.title = title;
+    this.emitEvent({ type: 'thread-title', threadId, title });
   }
 
   /** Permanently delete only an explicitly confirmed, currently idle conversation. */
@@ -1844,6 +1873,10 @@ export class CodexBridge extends EventEmitter {
       return;
     }
     const threadId = safeText(params.threadId, 160);
+    if (method === 'thread/name/updated' && typeof params.threadName === 'string' && params.threadName.trim()) {
+      this.updateThreadTitle(threadId, clip(params.threadName.trim(), MAX_THREAD_TITLE_LENGTH));
+      return;
+    }
     const thread = this.threads.get(threadId);
     if (!thread) return;
     const turnId = safeText(params.turnId, 160) || undefined;
@@ -2103,7 +2136,7 @@ export class CodexBridge extends EventEmitter {
     const updatedAt = Number.isFinite(updated) ? (updated > 100_000_000_000 ? updated : updated * 1000) : Date.now();
     const cachedSortAt = this.threads.get(id)?.sortAt;
     return {
-      id, title: clip(safeText(raw.name || raw.preview || '新对话'), 160),
+      id, title: clip(safeText(raw.name || raw.preview || '新对话'), MAX_THREAD_TITLE_LENGTH),
       ...(raw.threadSource === SIDE_CHAT_SOURCE || (raw.originator === 'mac_chat' && raw.forkedFromId) || this.threads.get(id)?.sideChat
         ? { sideChat: true } : {}),
       preview: clip(safeText(raw.preview), 240), cwd: safeText(raw.cwd, 1000) || fallbackCwd,

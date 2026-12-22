@@ -4,9 +4,11 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  ArrowUpRight,
   Check,
   ChatCircleDots,
   CaretDown,
+  CaretUp,
   CircleNotch,
   ClockCounterClockwise,
   Code,
@@ -42,6 +44,7 @@ import { isReconnectProgress, isTurnActivity } from '../shared/protocol';
 import { appBasePath, appPath, isPortalAppPath } from './appPath';
 import { splitVisualizationMessage } from '../shared/visualization';
 import { MessageVisualization } from './MessageVisualization';
+import { MermaidDiagram } from './MermaidDiagram';
 import { containsMarkdownImage, isRasterImageLink, isOutputImageSource, OutputImage, OutputImageProvider } from './OutputImage';
 import WorkspacePanel, { type PanelTab } from './WorkspacePanel';
 import SwipeableThreadRow from './SwipeableThreadRow';
@@ -89,6 +92,7 @@ const PREVIEWABLE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif',
 const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 3;
 const MAX_DELETED_THREAD_IDS = 256;
 const MAX_VISIBLE_MESSAGES = 10;
+const DEFAULT_MESSAGE_WIDTH = 860;
 const MODEL_PREFERENCE_STORAGE_KEY = 'mac-chat-model-preference';
 
 type ThreadWithComposer = ThreadDetail;
@@ -175,6 +179,7 @@ function makeAttachmentKey() {
 
 const THEME_STORAGE_KEY = 'mac-chat-theme';
 const PERMISSION_MODE_STORAGE_KEY = 'mac-chat-permission-mode';
+const DEFAULT_DISPLAY_NAME = 'Mac Chat';
 const COMPACT_LAYOUT_QUERY = '(max-width: 959px)';
 const WORKSPACE_OVERLAY_QUERY = '(max-width: 1279px)';
 const TOUCH_KEYBOARD_QUERY = '(pointer: coarse) and (hover: none)';
@@ -198,6 +203,128 @@ function safelySetStoredValue(key: string, value: string) {
 
 function safelyRemoveStoredValue(key: string) {
   try { window.localStorage.removeItem(key); } catch { /* Storage may be disabled by browser policy. */ }
+}
+
+function MainConversation({ title, scrollRef, onScroll, showWidthControl, nearBottom, children }: {
+  title: string;
+  scrollRef: React.RefObject<HTMLElement | null>;
+  onScroll: () => void;
+  showWidthControl: boolean;
+  nearBottom: boolean;
+  children: React.ReactNode;
+}) {
+  const storageKey = `mac-chat-message-width:${appBasePath()}`;
+  const [preferredWidth, setPreferredWidth] = useState(() => {
+    const saved = Number(safelyGetStoredValue(storageKey));
+    return Number.isSafeInteger(saved) && saved > 0 ? saved : DEFAULT_MESSAGE_WIDTH;
+  });
+  const [availableWidth, setAvailableWidth] = useState(DEFAULT_MESSAGE_WIDTH);
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const drag = useRef<AbortController | null>(null);
+  const minWidth = Math.min(480, Math.floor(availableWidth * .7));
+  const clampWidth = (value: number) => Math.min(availableWidth, Math.max(minWidth, Math.round(value)));
+  const width = clampWidth(dragWidth ?? preferredWidth);
+  const bubbleLimit = Math.round(540 * width / Math.min(DEFAULT_MESSAGE_WIDTH, availableWidth));
+
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      const size = Math.floor(entry.contentRect.width);
+      if (size > 0) setAvailableWidth(size);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [scrollRef]);
+
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (nearBottom && element) element.scrollTop = element.scrollHeight;
+  }, [width, nearBottom, scrollRef]);
+
+  useLayoutEffect(() => {
+    if (!showWidthControl) setDragWidth(null);
+    return () => {
+      drag.current?.abort();
+      drag.current = null;
+    };
+  }, [showWidthControl]);
+
+  function saveWidth(next: number) {
+    setPreferredWidth(next);
+    safelySetStoredValue(storageKey, String(next));
+  }
+
+  function startDrag(event: React.PointerEvent<HTMLDivElement>) {
+    if (!event.isPrimary || event.button > 0 || drag.current) return;
+    event.preventDefault();
+    const { pointerId, clientX } = event;
+    const controller = new window.AbortController();
+    drag.current = controller;
+    setDragWidth(width);
+    event.currentTarget.setPointerCapture?.(pointerId);
+
+    const options = { signal: controller.signal };
+    // The message column stays centered, so moving one edge changes both sides.
+    const widthAtPointer = (x: number) => clampWidth(width + 2 * (x - clientX));
+    function endDrag() {
+      controller.abort();
+      drag.current = null;
+      setDragWidth(null);
+    }
+    window.addEventListener('pointermove', (move) => {
+      if (move.pointerId !== pointerId) return;
+      if (move.pointerType === 'mouse' && move.buttons === 0) endDrag();
+      else setDragWidth(widthAtPointer(move.clientX));
+    }, options);
+    window.addEventListener('pointerup', (up) => {
+      if (up.pointerId !== pointerId) return;
+      const next = widthAtPointer(up.clientX);
+      if (next !== width) saveWidth(next);
+      endDrag();
+    }, options);
+    window.addEventListener('pointercancel', (cancel) => {
+      if (cancel.pointerId === pointerId) endDrag();
+    }, options);
+    window.addEventListener('blur', endDrag, options);
+  }
+
+  return (
+    <div className="conversation-frame" style={{
+      '--main-message-width': `${width}px`,
+      '--main-user-bubble-limit': `${bubbleLimit}px`,
+    } as React.CSSProperties}>
+      <section className="conversation" aria-label={title} ref={scrollRef} onScroll={onScroll}>
+        {children}
+      </section>
+      {showWidthControl && minWidth < availableWidth && <div
+        className={`message-width-grip${dragWidth !== null ? ' is-resizing' : ''}`}
+        role="separator"
+        tabIndex={0}
+        aria-label="调整聊天气泡宽度"
+        aria-controls="main-conversation-messages"
+        aria-orientation="vertical"
+        aria-valuemin={minWidth}
+        aria-valuemax={availableWidth}
+        aria-valuenow={width}
+        aria-valuetext={`${width} 像素`}
+        title="拖动调整聊天气泡宽度，双击恢复默认"
+        onPointerDown={startDrag}
+        onDoubleClick={() => saveWidth(DEFAULT_MESSAGE_WIDTH)}
+        onKeyDown={(event) => {
+          const next = event.key === 'ArrowLeft' ? width - 24
+            : event.key === 'ArrowRight' ? width + 24
+              : event.key === 'Home' ? minWidth
+                : event.key === 'End' ? availableWidth
+                  : null;
+          if (next === null) return;
+          event.preventDefault();
+          const clamped = clampWidth(next);
+          if (clamped !== width) saveWidth(clamped);
+        }}
+      />}
+    </div>
+  );
 }
 
 const SIDE_CHAT_IDS_KEY = 'mac-chat-side-thread-ids';
@@ -251,7 +378,7 @@ async function request<T>(url: string, init: ApiInit = {}): Promise<T> {
 }
 
 function apiErrorMessage(code: string | undefined, fallback: string): string {
-  return code === 'mac_chat_session_expired' ? 'Mac Chat 会话正在恢复。刚才的操作没有自动重发，请重试。' : code ?? fallback;
+  return code === 'mac_chat_session_expired' ? '会话正在恢复。刚才的操作没有自动重发，请重试。' : code ?? fallback;
 }
 
 function isAbsolutePath(value: string) {
@@ -275,7 +402,7 @@ function statusLabel(status: ChatMessage['status']) {
   return '已完成';
 }
 
-function Login({ onLogin }: { onLogin: (token: string) => Promise<void> }) {
+function Login({ displayName, onLogin }: { displayName: string; onLogin: (token: string) => Promise<void> }) {
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -297,9 +424,9 @@ function Login({ onLogin }: { onLogin: (token: string) => Promise<void> }) {
     <main className="login-page">
       <section className="login-card" aria-labelledby="login-title">
         <div className="login-mark" aria-hidden="true"><ChatCircleDots size={25} weight="fill" /></div>
-        <p className="eyebrow">MAC CHAT <span>·</span> CODEX</p>
+        <p className="eyebrow app-brand">{displayName} <span>·</span> CODEX</p>
         <h1 id="login-title">连接你的 Mac</h1>
-        <p className="login-copy">输入你在 Mac Chat 服务端配置的访问令牌。令牌仅用于登录本服务，不会由应用保存在浏览器中。</p>
+        <p className="login-copy">输入服务端配置的访问令牌。令牌仅用于登录本服务，不会由应用保存在浏览器中。</p>
         <form onSubmit={submit}>
           <label className="field-label" htmlFor="access-token">访问令牌</label>
           <input
@@ -375,17 +502,19 @@ function CopyButton({ value, label = '复制' }: { value: string; label?: string
   );
 }
 
-function MarkdownBody({ text, threadId, messageId, workspaceRoot }: { text: string; threadId: string; messageId: string; workspaceRoot: string }) {
+function MarkdownBody({ text, threadId, messageId, workspaceRoot, theme, streaming }: { text: string; threadId: string; messageId: string; workspaceRoot: string; theme: Theme; streaming: boolean }) {
   const components = useMemo(() => ({
     pre({ children, ...props }: React.ComponentProps<'pre'>) {
       const child = React.Children.toArray(children)[0] as React.ReactElement<{ className?: string; children?: React.ReactNode }> | undefined;
       const codeChildren = child?.props?.children;
       const codeText = codeChildren == null ? '' : String(codeChildren).replace(/\n$/, '');
       const language = child?.props?.className?.replace('language-', '') || '代码';
+      const source = <pre {...props}>{children}</pre>;
+      const renderMermaid = !streaming && language.toLowerCase() === 'mermaid' && codeText.trim();
       return (
         <div className="code-shell">
           <div className="code-head"><span>{language}</span><CopyButton value={codeText} label="复制代码" /></div>
-          <pre {...props}>{children}</pre>
+          {renderMermaid ? <MermaidDiagram key={`${theme}:${codeText}`} source={codeText} theme={theme} fallback={source} /> : source}
         </div>
       );
     },
@@ -402,7 +531,7 @@ function MarkdownBody({ text, threadId, messageId, workspaceRoot }: { text: stri
     img({ src, alt }: React.ComponentProps<'img'>) {
       return <OutputImage threadId={threadId} messageId={messageId} source={src || ''} workspaceRoot={workspaceRoot} alt={alt || ''} />;
     },
-  }), [threadId, messageId, workspaceRoot]);
+  }), [threadId, messageId, workspaceRoot, theme, streaming]);
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
@@ -454,10 +583,17 @@ function TurnActivity({ activities }: { activities: ChatMessage[] }) {
       </div>
       <ToolOutput message={message} />
     </div>)}
+    <button type="button" className="icon-button tool-activity-collapse" aria-label="收起思考过程" title="收起思考过程"
+      onClick={(event) => {
+        const disclosure = event.currentTarget.closest('details');
+        if (!disclosure) return;
+        disclosure.open = false;
+        disclosure.querySelector('summary')?.focus();
+      }}><CaretUp size={17} aria-hidden="true" /></button>
   </ToolDisclosure>;
 }
 
-function MessageList({ thread, start }: { thread: ThreadDetail; start: number }) {
+function MessageList({ thread, start, theme }: { thread: ThreadDetail; start: number; theme: Theme }) {
   const activitiesByTurn = new Map<string, ChatMessage[]>();
   const activityGroups = new Map<string, string>();
   let turn = 'history';
@@ -474,14 +610,14 @@ function MessageList({ thread, start }: { thread: ThreadDetail; start: number })
   const rendered = new Set<string>();
   return <>{thread.messages.slice(start).map((message) => {
     const group = activityGroups.get(message.id);
-    if (!group) return <MessageView key={message.id} message={message} threadId={thread.id} workspaceRoot={thread.cwd} />;
+    if (!group) return <MessageView key={message.id} message={message} threadId={thread.id} workspaceRoot={thread.cwd} theme={theme} />;
     if (rendered.has(group)) return null;
     rendered.add(group);
     return <TurnActivity key={`${thread.id}:${group}`} activities={activitiesByTurn.get(group)!} />;
   })}</>;
 }
 
-function MessageView({ message, threadId, workspaceRoot = '' }: { message: ChatMessage; threadId: string; workspaceRoot?: string }) {
+function MessageView({ message, threadId, workspaceRoot = '', theme }: { message: ChatMessage; threadId: string; workspaceRoot?: string; theme: Theme }) {
   if (message.activityCount !== undefined) {
     return <div className="tool-card tool-activity-summary">
       <span className="tool-icon"><TerminalWindow size={16} aria-hidden="true" /></span>
@@ -506,7 +642,7 @@ function MessageView({ message, threadId, workspaceRoot = '' }: { message: ChatM
     <article className="assistant-message">
       <div className="markdown-body">
         {splitVisualizationMessage(message.text).map((part, index) => {
-          if ('text' in part) return <MarkdownBody key={index} text={part.text} threadId={threadId} messageId={message.id} workspaceRoot={workspaceRoot} />;
+          if ('text' in part) return <MarkdownBody key={index} text={part.text} threadId={threadId} messageId={message.id} workspaceRoot={workspaceRoot} theme={theme} streaming={message.status === 'running'} />;
           if (message.status === 'running' || message.role !== 'assistant') return null;
           const { path, title } = part.visualization;
           const query = new URLSearchParams({ messageId: message.id, src: path });
@@ -529,7 +665,7 @@ function historyPageStart(messages: ChatMessage[], end: number, limit: number): 
   return start;
 }
 
-function SideHistory({ thread, children }: { thread?: ThreadDetail; children: React.ReactNode }) {
+function SideHistory({ thread, theme, children }: { thread?: ThreadDetail; theme: Theme; children: React.ReactNode }) {
   const [limit, setLimit] = useState(MAX_VISIBLE_MESSAGES);
   const start = thread ? historyPageStart(thread.messages, thread.messages.length, limit) : 0;
   const list = useRef<HTMLDivElement>(null);
@@ -550,7 +686,7 @@ function SideHistory({ thread, children }: { thread?: ThreadDetail; children: Re
       previousHeight.current = list.current?.scrollHeight ?? null;
       setLimit(limit + MAX_VISIBLE_MESSAGES);
     }}>加载更多</button>}
-    {thread && <MessageList thread={thread} start={start} />}
+    {thread && <MessageList thread={thread} start={start} theme={theme} />}
     {children}
   </div>;
 }
@@ -596,6 +732,8 @@ function ApprovalCard({ approval, busy, onDecision }: { approval: Approval; busy
 function SettingsDialog({
   status,
   defaultCwd,
+  customDisplayName,
+  onDisplayNameChange,
   themePreference,
   onThemePreferenceChange,
   onCwdChange,
@@ -606,6 +744,8 @@ function SettingsDialog({
 }: {
   status: ConnectionStatus | null;
   defaultCwd: string;
+  customDisplayName: string;
+  onDisplayNameChange: (name: string) => void;
   themePreference: ThemePreference;
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onCwdChange: (path: string) => void;
@@ -660,7 +800,7 @@ function SettingsDialog({
   return (
     <div className="dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section className="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title" ref={dialogRef}>
-        <header className="dialog-header"><div><p className="eyebrow">MAC CHAT</p><h2 id="settings-title">连接与设置</h2></div><button ref={closeRef} className="icon-button" aria-label="关闭设置" onClick={onClose}><X size={19} /></button></header>
+        <header className="dialog-header"><div><p className="eyebrow app-brand">{customDisplayName.trim() || DEFAULT_DISPLAY_NAME}</p><h2 id="settings-title">连接与设置</h2></div><button ref={closeRef} className="icon-button" aria-label="关闭设置" onClick={onClose}><X size={19} /></button></header>
         <section className="settings-section appearance-section" aria-labelledby="appearance-heading">
           <h3 id="appearance-heading">外观</h3>
           <p className="section-help">选择应用的显示主题。</p>
@@ -677,6 +817,11 @@ function SettingsDialog({
               </label>
             ))}
           </fieldset>
+          <div className="display-name-setting">
+            <label className="field-label" htmlFor="display-name">显示名称</label>
+            <div className="settings-input-wrap"><input id="display-name" value={customDisplayName} onChange={(event) => onDisplayNameChange(event.target.value)} placeholder={DEFAULT_DISPLAY_NAME} aria-describedby="display-name-help" /></div>
+            <p id="display-name-help" className="section-help">自动保存在当前浏览器。留空恢复默认名称。</p>
+          </div>
         </section>
         <section className="settings-section">
           <div className="settings-row-heading"><h3>Mac 连接</h3><span className={`status-pill ${status?.connected ? 'is-connected' : ''}`}><i />{status?.connected ? '已连接' : status?.state === 'connecting' ? '正在连接' : status?.state === 'error' ? '连接异常' : '未连接'}</span></div>
@@ -699,12 +844,12 @@ function SettingsDialog({
           <h3>新对话工作目录</h3>
           <p className="section-help">仅用于之后新建的对话。请填写 Mac 上真实存在的绝对路径。</p>
           <label className="sr-only" htmlFor="working-directory">新对话工作目录</label>
-          <div className="path-input-wrap"><FolderSimple size={17} /><input id="working-directory" value={defaultCwd} onChange={(event) => onCwdChange(event.target.value)} placeholder="/Users/you/Projects" autoCapitalize="off" spellCheck={false} /></div>
+          <div className="settings-input-wrap"><FolderSimple size={17} /><input id="working-directory" className="path-value" value={defaultCwd} onChange={(event) => onCwdChange(event.target.value)} placeholder="/Users/you/Projects" autoCapitalize="off" spellCheck={false} /></div>
           {defaultCwd && !isAbsolutePath(defaultCwd) && <p className="form-error">请输入以 / 开头的绝对路径。</p>}
         </section>
         <details className="setup-help">
           <summary>如何配置 SSH 连接？</summary>
-          <div><p>在 Mac Chat 服务端的 <code>.env</code> 中配置目标 Mac 与 Codex 工作目录：</p><pre>TRANSPORT=ssh<br />SSH_HOST=your-mac<br />SSH_USER=your-user<br />CODEX_CWD=/Users/you/Projects</pre><p>建议使用 SSH 密钥，并在服务端 Mac 的 <code>~/.ssh/config</code> 配置主机。不要把私钥或 SSH 密码粘贴到浏览器。</p></div>
+          <div><p>在服务端的 <code>.env</code> 中配置目标 Mac 与 Codex 工作目录：</p><pre>TRANSPORT=ssh<br />SSH_HOST=your-mac<br />SSH_USER=your-user<br />CODEX_CWD=/Users/you/Projects</pre><p>建议使用 SSH 密钥，并在服务端 Mac 的 <code>~/.ssh/config</code> 配置主机。不要把私钥或 SSH 密码粘贴到浏览器。</p></div>
         </details>
         {logoutError && <p className="settings-error" role="alert">{logoutError}</p>}
         <div className="logout-row"><button className="logout-button" disabled={logoutBusy} onClick={() => void logout()}>{logoutBusy && <CircleNotch size={13} className="spin" />}退出此浏览器</button><span>清除此设备的登录状态</span></div>
@@ -848,6 +993,9 @@ function threadSummary(thread: ThreadDetail, previous?: ThreadSummary | ThreadDe
 }
 
 export default function App() {
+  const displayNameStorageKey = `mac-chat-display-name:${appBasePath()}`;
+  const [customDisplayName, setCustomDisplayName] = useState(() => safelyGetStoredValue(displayNameStorageKey) ?? '');
+  const displayName = customDisplayName.trim() || DEFAULT_DISPLAY_NAME;
   const [themePreference, setThemePreference] = useState<ThemePreference>(getThemePreference);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(getPermissionModePreference);
   const permissionModeRef = useRef(permissionMode);
@@ -1239,6 +1387,15 @@ export default function App() {
     return () => media.removeListener?.(update);
   }, [themePreference]);
 
+  useEffect(() => { document.title = displayName; }, [displayName]);
+
+  function changeDisplayName(name: string) {
+    setCustomDisplayName(name);
+    const trimmed = name.trim();
+    if (trimmed) safelySetStoredValue(displayNameStorageKey, trimmed);
+    else safelyRemoveStoredValue(displayNameStorageKey);
+  }
+
   const chooseThemePreference = useCallback((preference: ThemePreference) => {
     setThemePreference(preference);
     safelySetStoredValue(THEME_STORAGE_KEY, preference);
@@ -1375,6 +1532,25 @@ export default function App() {
       safelyRemoveStoredValue('mac-chat-selected-thread');
     }
   }, [discardDraftAttachmentsForKey, validateThread]);
+
+  const applyThreadTitle = useCallback((threadId: string, title: string) => {
+    if (!title || deletedThreadIdsRef.current.has(threadId)) return;
+    if (!threadMapRef.current[threadId] && !threadsRef.current.some((thread) => thread.id === threadId)) return;
+    const detail = threadMapRef.current[threadId];
+    threadVersions.current[threadId] = (threadVersions.current[threadId] || 0) + 1;
+    if (detail && detail.title !== title) {
+      const updated = { ...detail, title };
+      threadMapRef.current = { ...threadMapRef.current, [threadId]: updated };
+      setThreadMap((current) => ({ ...current, [threadId]: updated }));
+    }
+    setThreads((current) => current.map((thread) => thread.id === threadId ? { ...thread, title } : thread));
+  }, []);
+
+  async function renameThread(threadId: string, title: string) {
+    const generation = authGenerationRef.current;
+    const updated = await callApi<{ title: string }>(`/api/threads/${encodeURIComponent(threadId)}`, { method: 'PATCH', body: { title } });
+    if (generation === authGenerationRef.current && authRef.current === 'signed-in') applyThreadTitle(threadId, updated.title);
+  }
 
   async function deleteThread(thread: ThreadSummary, generation: number) {
     if (deletingThreadIdsRef.current.has(thread.id)) return;
@@ -1997,6 +2173,8 @@ export default function App() {
           updateThread(event.thread, 'event');
         } else if (event.type === 'thread-deleted') {
           applyDeletedThread(event.threadId);
+        } else if (event.type === 'thread-title') {
+          applyThreadTitle(event.threadId, event.title);
         } else if (event.type === 'resync') {
           handleResyncEvent(event);
         } else if (event.type === 'error') {
@@ -2011,7 +2189,7 @@ export default function App() {
       if (historySyncTimerRef.current !== null) window.clearTimeout(historySyncTimerRef.current);
       historySyncTimerRef.current = null;
     };
-  }, [applyDeletedThread, applyStatus, auth, callApi, handleResyncEvent, handleUnauthorized, invalidateThreads, synchronizeHistory, updateThread]);
+  }, [applyDeletedThread, applyStatus, applyThreadTitle, auth, callApi, handleResyncEvent, handleUnauthorized, invalidateThreads, synchronizeHistory, updateThread]);
 
   const selectedThread = selectedId && !invalidatedThreadIds.has(selectedId) ? threadMap[selectedId] : null;
   const defaultHistoryStart = selectedThread ? historyPageStart(selectedThread.messages, selectedThread.messages.length, MAX_VISIBLE_MESSAGES) : 0;
@@ -3028,19 +3206,19 @@ export default function App() {
   useEffect(() => { stopDictation(); }, [selectedId]);
 
   if (auth === 'checking') {
-    return <main className="boot-screen">{bootError ? <section className="boot-error"><p role="alert">{bootError}</p><button className="secondary-button" onClick={() => void refreshBootstrap().catch((reason) => setBootError(reason instanceof Error ? reason.message : '无法连接服务。'))}><ArrowClockwise size={16} />重试连接</button></section> : <><CircleNotch size={20} className="spin" /><span>正在连接 Mac Chat…</span></>}<ThemeToggle theme={theme} onToggle={toggleTheme} className="login-theme-toggle" /></main>;
+    return <main className="boot-screen">{bootError ? <section className="boot-error"><p role="alert">{bootError}</p><button className="secondary-button" onClick={() => void refreshBootstrap().catch((reason) => setBootError(reason instanceof Error ? reason.message : '无法连接服务。'))}><ArrowClockwise size={16} />重试连接</button></section> : <><CircleNotch size={20} className="spin" /><span>正在连接 {displayName}…</span></>}<ThemeToggle theme={theme} onToggle={toggleTheme} className="login-theme-toggle" /></main>;
   }
   if (auth === 'signed-out' && isPortalAppPath()) {
     return <main className="boot-screen">
       <section className="boot-error">
-        <p role="alert">{bootError || 'Mac Chat 未能建立门户会话。'}</p>
+        <p role="alert">{bootError || `${displayName} 未能建立门户会话。`}</p>
         <button className="secondary-button" onClick={() => void refreshBootstrap().catch((reason) => setBootError(reason instanceof Error ? reason.message : '无法连接服务。'))}>重试连接</button>{' '}
         <a href="/portal/login/">返回门户登录</a>
       </section>
       <ThemeToggle theme={theme} onToggle={toggleTheme} className="login-theme-toggle" />
     </main>;
   }
-  if (auth === 'signed-out') return <div className="signed-out-shell"><ThemeToggle theme={theme} onToggle={toggleTheme} className="login-theme-toggle" /><Login onLogin={async (token) => {
+  if (auth === 'signed-out') return <div className="signed-out-shell"><ThemeToggle theme={theme} onToggle={toggleTheme} className="login-theme-toggle" /><Login displayName={displayName} onLogin={async (token) => {
     await callApi<{ ok: true }>('/api/login', { method: 'POST', body: { token } });
     await refreshBootstrap();
   }} /></div>;
@@ -3048,7 +3226,6 @@ export default function App() {
   const currentCwd = selectedThread?.cwd || (selectedId ? threadMap[selectedId]?.cwd : '') || defaultCwd || status?.cwd || '';
   const sideDraft = drafts[sideKey] || '';
   const sideInterrupt = sideId && interruptStates[sideId]?.turnId === sideThread?.activeTurnId ? interruptStates[sideId] : null;
-  const sideCwd = sideThread?.cwd || (sideId ? threadMap[sideId]?.cwd : currentCwd);
   const visiblePending = selectedPending.filter((message) => !message.confirmed);
   const queueVisible = Boolean(selectedId && selectedQueue.length > 0);
   const speechRecognition = (window as unknown as { SpeechRecognition?: new () => BrowserSpeechRecognition; webkitSpeechRecognition?: new () => BrowserSpeechRecognition }).SpeechRecognition
@@ -3062,7 +3239,7 @@ export default function App() {
       <div className={`drawer-backdrop ${onDrawer ? 'is-open' : ''}`} aria-hidden={!onDrawer} onMouseDown={(event) => { if (event.target === event.currentTarget) { setMobileNavOpen(false); navButtonRef.current?.focus(); } }} />
       <aside ref={sidebarRef} id="history-panel" className={`sidebar ${collapsedSidebar ? 'is-desktop-collapsed' : ''} ${onDrawer ? 'mobile-drawer is-open' : ''}`} aria-label="对话历史" role={onDrawer && !settingsOpen ? 'dialog' : undefined} aria-modal={onDrawer && !settingsOpen ? 'true' : undefined} aria-hidden={sidebarUnavailable} inert={sidebarUnavailable}>
         <div className="sidebar-top">
-          <button className="brand-button" aria-hidden={collapsedSidebar} inert={collapsedSidebar} onClick={newChat}><span className="brand-mark"><ChatCircleDots size={19} weight="fill" /></span><span>Mac Chat</span></button>
+          <button className="brand-button" title={displayName} aria-hidden={collapsedSidebar} inert={collapsedSidebar} onClick={newChat}><span className="brand-mark"><ChatCircleDots size={19} weight="fill" /></span><span className="brand-name">{displayName}</span></button>
           <button className="icon-button sidebar-collapse" aria-label={narrowLayout ? '关闭侧边栏' : collapsedSidebar ? '展开侧边栏' : '收起侧边栏'} title={narrowLayout ? '关闭侧边栏' : collapsedSidebar ? '展开侧边栏' : '收起侧边栏'} onClick={() => {
             if (narrowLayout) { setMobileNavOpen(false); navButtonRef.current?.focus(); }
             else setDesktopSidebarCollapsed((value) => !value);
@@ -3102,6 +3279,7 @@ export default function App() {
               onOpenChange={setOpenThreadRowId}
               onSelect={(id) => void selectThread(id)}
               onDelete={requestDeleteConfirmation}
+              onRename={renameThread}
               formatDate={formatDate}
             />;
           })}
@@ -3133,7 +3311,8 @@ export default function App() {
           </div>
         </header>
         {(connectionError || globalError) && <div className="global-error" role="alert"><span>{connectionError || globalError}</span><button className="global-retry" onClick={() => void refreshBootstrap().catch((reason) => setGlobalError(reason instanceof Error ? reason.message : '重新同步失败。'))}>重新同步</button><button className="icon-button" aria-label="关闭提示" onClick={() => { if (connectionError) setConnectionError(''); else setGlobalError(''); }}><X size={16} /></button></div>}
-        <section className="conversation" aria-label={selectedThread?.title || '对话'} ref={scrollRef} onScroll={scrollMessages}>
+        <MainConversation title={selectedThread?.title || '对话'} scrollRef={scrollRef} onScroll={scrollMessages}
+          showWidthControl={Boolean(selectedThread || (!selectedId && visiblePending.length > 0))} nearBottom={nearBottom}>
           {!selectedId && visiblePending.length === 0 ? (
             <div className="welcome-state">
               <div className="welcome-symbol"><Code size={23} /></div>
@@ -3146,7 +3325,7 @@ export default function App() {
               </div>
             </div>
           ) : !selectedId ? (
-            <div className="message-column" role="log" aria-label="对话消息" aria-live="polite" aria-relevant="additions text">
+            <div className="message-column" id="main-conversation-messages" role="log" aria-label="对话消息" aria-live="polite" aria-relevant="additions text">
               <div className="conversation-context"><span>新对话</span><span className="context-dot">·</span><code>{currentCwd}</code></div>
               {visiblePending.map((message) => <PendingMessageView key={message.id} message={message} />)}
             </div>
@@ -3156,10 +3335,10 @@ export default function App() {
                 : <><span className="working-orbit" />{status?.connected ? '正在打开对话…' : '等待连接…'}</>}
             </div>
           ) : (
-            <div className="message-column" role="log" aria-label="对话消息" aria-live="polite" aria-relevant="additions text">
+            <div className="message-column" id="main-conversation-messages" role="log" aria-label="对话消息" aria-live="polite" aria-relevant="additions text">
               <div className="conversation-context"><span>{selectedThread.title || '新对话'}</span><span className="context-dot">·</span><code>{selectedThread.cwd}</code></div>
               {selectedHistoryStart > 0 && <button type="button" className="secondary-button load-older-messages" onClick={loadOlderMessages}>加载更多</button>}
-              <MessageList thread={selectedThread} start={selectedHistoryStart} />
+              <MessageList thread={selectedThread} start={selectedHistoryStart} theme={theme} />
               {visiblePending.map((message) => <PendingMessageView key={message.id} message={message} />)}
               {interruptStates[selectedId] && <div className="assistant-working" role="status">
                 {selectedThread.activeTurnId !== interruptStates[selectedId].turnId ? '任务已结束。'
@@ -3167,14 +3346,14 @@ export default function App() {
                 {selectedThread.activeTurnId === interruptStates[selectedId].turnId && interruptStates[selectedId].status !== 'sending'
                   && <button type="button" className="pending-sync-button" onClick={() => void interruptTurn(true)}>同步任务状态</button>}
               </div>}
-              {selectedThread.activeTurnId && <div className="assistant-working" role="status"><span className="working-orbit" />Codex 正在 Mac 上工作…</div>}
+              {selectedThread.activeTurnId && <div className="assistant-working" role="status"><span className="working-orbit" />Codex 正在工作…</div>}
               {!selectedThread.activeTurnId && selectedAwaiting && <div className="assistant-working" role="status"><span className="working-orbit" />正在同步任务状态…<button type="button" className="pending-sync-button" disabled={statusSyncBusy[selectedId]} onClick={() => void synchronizeSubmittedThread(selectedId, selectedAwaiting)}>重新同步</button></div>}
               {selectedThread.approvals.map((approval: Approval) => <ApprovalCard key={approval.id} approval={approval} busy={selectedReadOnly || Boolean(approvalBusy[approval.id])} onDecision={(id, decision) => void decideApproval(id, decision)} />)}
               {selectedThread.error && <div className="thread-error" role="alert">{selectedThread.error}</div>}
               {selectedThread.activeTurnId && selectedThread.retryMessage && <div className="thread-error" role="status">{selectedThread.retryMessage}</div>}
             </div>
           )}
-        </section>
+        </MainConversation>
         {!nearBottom && selectedId && <button className="jump-latest" aria-label="跳到最新消息" onClick={() => { setNearBottom(true); if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }}><ArrowDown size={17} /></button>}
         <div className="composer-area">
           {status?.connected ? null : <div className="disconnected-banner"><span className="status-light" />Mac 尚未连接。<button onClick={openSettings}>打开连接设置</button></div>}
@@ -3322,14 +3501,7 @@ export default function App() {
         tab={workspaceTab}
         setTab={setWorkspaceTab}
         sideChat={<>
-          <div className="workspace-preview-heading">
-            <div><h2>{sideThread?.title || '新侧边聊天'}</h2><span title={sideCwd}>{sideCwd}</span></div>
-            {sideId && <div className="workspace-preview-actions">
-              <button className="icon-button" aria-label="新建侧边聊天" title="新建侧边聊天" disabled={sideBusy} onClick={() => setBranches((current) => ({ ...current, [parentKey]: {} }))}><Plus size={18} /></button>
-              <button className="secondary-button workspace-continue" onClick={() => continueInMain(sideId)}>在主窗口继续</button>
-            </div>}
-          </div>
-          <SideHistory key={sideKey} thread={sideThread}>
+          <SideHistory key={sideKey} thread={sideThread} theme={theme}>
             {!sideId && !sideBusy && <p className="workspace-empty-state">{selectedId ? '发送第一条消息时，将继承主对话当前的上下文。之后两边独立继续。' : '还没有主对话。发送消息将创建独立聊天。'}</p>}
             {pendingSubmissions[sideKey]?.filter((item) => !item.confirmed).map((item) => <PendingMessageView key={item.id} message={item} />)}
             {sideThread?.approvals.map((approval) => <ApprovalCard key={approval.id} approval={approval} busy={!!sideThread.readOnly || !!approvalBusy[approval.id] || !status?.connected} onDecision={(id, decision) => void decideApproval(id, decision, sideId)} />)}
@@ -3348,9 +3520,16 @@ export default function App() {
                   void submitMessage(undefined, true);
                 }
               }} />
-            <div><small>{permissionMode === 'full-access' ? '完全访问' : '按需授权'}{preferredEffort && <span> · {formatEffort(preferredEffort)}</span>}</small>
-              {sideThread?.activeTurnId ? <button type="button" className="send-button stop-button" aria-label="停止侧边任务" disabled={!status?.connected || sideThread.readOnly || sideInterrupt?.status === 'sending'} onClick={() => void interruptTurn(sideInterrupt?.status === 'waiting', sideId)}><Stop size={16} weight="fill" /></button>
-                : <button type="submit" className="send-button" aria-label="发送侧边消息" disabled={sideBlocked || !sideDraft.trim()}><ArrowUp size={18} weight="bold" /></button>}
+            <div className="side-composer-footer">
+              <small>{permissionMode === 'full-access' ? '完全访问' : '按需授权'}{preferredEffort && <span> · {formatEffort(preferredEffort)}</span>}</small>
+              <div className="side-composer-actions">
+                {sideId && <>
+                  <button type="button" className="icon-button" aria-label="新建侧边聊天" title="新建侧边聊天" disabled={sideBusy} onClick={() => setBranches((current) => ({ ...current, [parentKey]: {} }))}><Plus size={18} /></button>
+                  <button type="button" className="icon-button" aria-label="在主窗口继续" title="在主窗口继续" onClick={() => continueInMain(sideId)}><ArrowUpRight size={18} /></button>
+                </>}
+                {sideThread?.activeTurnId ? <button type="button" className="send-button stop-button" aria-label="停止侧边任务" disabled={!status?.connected || sideThread.readOnly || sideInterrupt?.status === 'sending'} onClick={() => void interruptTurn(sideInterrupt?.status === 'waiting', sideId)}><Stop size={16} weight="fill" /></button>
+                  : <button type="submit" className="send-button" aria-label="发送侧边消息" disabled={sideBlocked || !sideDraft.trim()}><ArrowUp size={18} weight="bold" /></button>}
+              </div>
             </div>
           </form>
         </>}
@@ -3363,7 +3542,7 @@ export default function App() {
         loadDirectory={loadWorkspaceDirectory}
         loadFile={loadWorkspaceFile}
       />}
-      {settingsOpen && <SettingsDialog status={status} defaultCwd={defaultCwd} themePreference={themePreference} onThemePreferenceChange={chooseThemePreference} onCwdChange={setDefaultCwd} onConnect={connect} onDisconnect={disconnect} onLogout={logout} onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && <SettingsDialog status={status} defaultCwd={defaultCwd} customDisplayName={customDisplayName} onDisplayNameChange={changeDisplayName} themePreference={themePreference} onThemePreferenceChange={chooseThemePreference} onCwdChange={setDefaultCwd} onConnect={connect} onDisconnect={disconnect} onLogout={logout} onClose={() => setSettingsOpen(false)} />}
     </div>
     {deleteConfirmation && <DeleteThreadDialog thread={deleteConfirmation.thread} onCancel={() => closeDeleteConfirmation(true)} onConfirm={confirmDeleteThread} />}
     </OutputImageProvider>

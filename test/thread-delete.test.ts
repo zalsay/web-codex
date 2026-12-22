@@ -62,6 +62,24 @@ async function until(check: () => boolean) {
   assert.fail('Expected fake RPC did not arrive');
 }
 
+test('renaming updates the title through the native metadata method without resuming a conversation', async t => {
+  const { bridge, child } = makeBridge();
+  t.after(() => bridge.disconnect());
+  await bridge.connect();
+  await bridge.getThread('history');
+  child.received = [];
+  const events: ServerEvent[] = [];
+  bridge.on('event', event => events.push(event));
+  for (const invalid of [null, '  ', 'a\nb', '宽'.repeat(161)]) {
+    await assert.rejects(bridge.renameThread('history', invalid), httpStatus(400));
+  }
+  assert.deepEqual(await bridge.renameThread('history', ' 新名称 '), { title: '新名称' });
+  assert.deepEqual(child.received.map(({ method, params }) => ({ method, params })), [
+    { method: 'thread/name/set', params: { threadId: 'history', name: '新名称' } },
+  ]);
+  assert.deepEqual(events, [{ type: 'thread-title', threadId: 'history', title: '新名称' }]);
+});
+
 test('deletion checks fresh metadata and sends the exact thread/delete RPC without resume or interrupt', async t => {
   const { bridge, child } = makeBridge();
   t.after(() => bridge.disconnect());

@@ -98,6 +98,8 @@ export type ThreadSummary = {
   lastTurnStatus?: 'completed';
 };
 
+export const MAX_THREAD_TITLE_LENGTH = 160;
+
 export type ThreadDetail = ThreadSummary & {
   messages: ChatMessage[];
   activeTurnId: string | null;
@@ -123,6 +125,7 @@ export type ServerEvent =
   | { type: 'status'; status: ConnectionStatus }
   | { type: 'thread'; threadId: string; thread: ThreadDetail }
   | { type: 'thread-deleted'; threadId: string }
+  | { type: 'thread-title'; threadId: string; title: string }
   /** A bounded live stream dropped or intentionally omitted snapshots; refresh authoritative history/details. */
   | { type: 'resync'; scope: 'all'; droppedEvents?: number; droppedErrors?: number; recentErrors?: string[]; deletedThreadIds?: string[]; deletedThreadIdsIncomplete?: boolean }
   | { type: 'error'; message: string };

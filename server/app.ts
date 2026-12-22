@@ -653,6 +653,10 @@ export function createApp(options: AppOptions): App {
           try { threadId = decodeURIComponent(threadRoute[1]!); }
           catch { throw Object.assign(new Error('Invalid thread id'), { statusCode: 400 }); }
           if (!threadRoute[2] && request.method === 'GET') { json(response, 200, await bridge.getThread(threadId, permissionModeQuery(url), url.searchParams.get('refresh') === '1')); return; }
+          if (!threadRoute[2] && request.method === 'PATCH') {
+            const body = jsonObject(await readJson(request));
+            json(response, 200, await bridge.renameThread(threadId, body.title)); return;
+          }
           if (!threadRoute[2] && request.method === 'DELETE') { json(response, 200, await bridge.deleteThread(threadId)); return; }
           if (threadRoute[2] === 'fork' && request.method === 'POST') {
             const body = jsonObject(await readJson(request));
