@@ -9,6 +9,8 @@ import { SseOutbox } from './sse-outbox.js';
 import { listWorkspaceDirectory, readWorkspaceFile } from './workspace-files.js';
 import { createProject, listProjects } from './projects.js';
 import { messageReferencesImage, readOutputImage } from './output-images.js';
+import { readVisualization, visualizationDocument, VISUALIZATION_CSP } from './visualization.js';
+import { splitVisualizationMessage } from '../shared/visualization.js';
 import { isPermissionMode, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_ATTACHMENT_BYTES, type PermissionMode, type ServerEvent } from '../shared/protocol.js';
 
 const COOKIE_NAME = 'mac_chat_session';
@@ -478,6 +480,31 @@ export function createApp(options: AppOptions): App {
           catch { throw Object.assign(new Error('Invalid attachment id'), { statusCode: 400 }); }
           await attachmentStore.remove(authenticated[0], id);
           json(response, 200, { ok: true }); return;
+        }
+        const visualizationRoute = /^\/api\/threads\/([^/]+)\/visualization$/.exec(url.pathname);
+        if (visualizationRoute && request.method === 'GET') {
+          if (config.transport !== 'local' || bridge.getStatus().state !== 'connected') {
+            throw Object.assign(new Error('可视化预览需要本机 Codex 连接。'), { statusCode: 409 });
+          }
+          let threadId: string;
+          try { threadId = decodeURIComponent(visualizationRoute[1]!); }
+          catch { throw Object.assign(new Error('会话 ID 无效。'), { statusCode: 400 }); }
+          const { messageId, source } = imageQuery(url);
+          const snapshot = await bridge.getThreadPreview(threadId);
+          const message = snapshot.messages.find((entry) => entry.id === messageId && entry.role === 'assistant');
+          if (!message || !splitVisualizationMessage(message.text).some((part) => 'visualization' in part && part.visualization.path === source)) {
+            throw Object.assign(new Error('该可视化未在指定的 Codex 助手消息中引用。'), { statusCode: 403 });
+          }
+          const html = visualizationDocument(await readVisualization(source));
+          response.setHeader('X-Frame-Options', 'SAMEORIGIN');
+          response.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Length': Buffer.byteLength(html),
+            'Content-Security-Policy': VISUALIZATION_CSP,
+            'Referrer-Policy': 'no-referrer',
+          });
+          response.end(html);
+          return;
         }
         const imageRoute = /^\/api\/threads\/([^/]+)\/image$/.exec(url.pathname);
         if (imageRoute && request.method === 'GET') {

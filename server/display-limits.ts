@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import type { ChatMessage, ThreadDetail } from '../shared/protocol.js';
+import { isTurnActivity, type ChatMessage, type ThreadDetail } from '../shared/protocol.js';
 
 export const MAX_MESSAGE_CHARS = 120_000;
 export const MAX_THREAD_MESSAGES = 200;
@@ -9,6 +9,32 @@ export const TEXT_TRUNCATION_NOTICE = '\n\n[仅当前 Web 显示已截断；完�
 export const HISTORY_NOTICE_ID = '__web_history_omitted__';
 const HISTORY_NOTICE_TITLE = '较早内容已省略';
 const HISTORY_NOTICE_TEXT = '较早内容已省略；完整记录仍保留在 Mac Codex 中。';
+
+export function turnActivitySummary(turnId: string, activityCount: number): ChatMessage {
+  return { id: `__turn_activity__:${turnId}`, turnId, role: 'tool', text: '', activityCount };
+}
+
+export function webThreadSnapshot(thread: ThreadDetail): ThreadDetail {
+  const snapshot = structuredClone(thread);
+  const activeTurns = new Set(snapshot.messages.filter((message) => message.status === 'running').map((message) => message.turnId));
+  if (snapshot.activeTurnId) activeTurns.add(snapshot.activeTurnId);
+  const historicalTurns = new Set(snapshot.messages.filter((message) => message.activityCount !== undefined).map((message) => message.turnId));
+  const summaries = new Map<string, ChatMessage>();
+  snapshot.messages = snapshot.messages.flatMap((message) => {
+    if (!isTurnActivity(message) || activeTurns.has(message.turnId) || (!message.turnId && snapshot.activeTurnId)) return [message];
+    if (historicalTurns.has(message.turnId)) return [];
+    const turn = message.turnId ?? message.id;
+    const summary = summaries.get(turn);
+    if (summary) {
+      summary.activityCount = (summary.activityCount ?? 0) + 1;
+      return [];
+    }
+    const created = turnActivitySummary(turn, 1);
+    summaries.set(turn, created);
+    return [created];
+  });
+  return snapshot;
+}
 
 /**
  * Bounds display text by UTF-16 code units without leaving half of a surrogate

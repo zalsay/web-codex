@@ -38,8 +38,10 @@ import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { DEFAULT_PERMISSION_MODE, isPermissionMode, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_ATTACHMENT_BYTES, type Approval, type ChatMessage, type ConnectionStatus, type ModelOption, type PermissionMode, type QueuedMessage, type ServerEvent, type ServiceTierForTurn, type ThreadDetail, type ThreadList, type ThreadStatusList, type ThreadStatusSummary, type ThreadSummary, type UploadedAttachment, type WorkspaceDirectory, type WorkspaceFile } from '../shared/protocol';
 import { copyTextToClipboard } from './clipboard';
-import { isReconnectProgress } from '../shared/protocol';
+import { isReconnectProgress, isTurnActivity } from '../shared/protocol';
 import { appBasePath, appPath, isPortalAppPath } from './appPath';
+import { splitVisualizationMessage } from '../shared/visualization';
+import { MessageVisualization } from './MessageVisualization';
 import { containsMarkdownImage, isRasterImageLink, isOutputImageSource, OutputImage, OutputImageProvider } from './OutputImage';
 import WorkspacePanel, { type PanelTab } from './WorkspacePanel';
 import SwipeableThreadRow from './SwipeableThreadRow';
@@ -424,22 +426,70 @@ function browserCompletionTitle(text: string): string | undefined {
   }
 }
 
+function ToolOutput({ message }: { message: ChatMessage }) {
+  return <>
+    {message.command && <div className="tool-command"><code>{message.command}</code><CopyButton value={message.command} label="复制命令" /></div>}
+    {message.text && <pre className="tool-output">{message.text}</pre>}
+    {message.exitCode !== undefined && message.exitCode !== null && <p className="exit-code">退出码：{message.exitCode}</p>}
+  </>;
+}
+
+function ToolDisclosure({ title, status, subtitle, children }: { title: string; status: ChatMessage['status']; subtitle: string; children: React.ReactNode }) {
+  return <details className={`tool-card tool-${status || 'completed'}`}>
+    <summary>
+      <span className="tool-icon"><TerminalWindow size={16} /></span>
+      <span className="tool-summary-copy"><strong>{title}</strong><small>{subtitle}</small></span>
+      <span className="tool-chevron">⌄</span>
+    </summary>
+    <div className="tool-body">{children}</div>
+  </details>;
+}
+
+function TurnActivity({ activities }: { activities: ChatMessage[] }) {
+  const status = (['running', 'failed', 'interrupted'] as const).find((candidate) => activities.some((message) => message.status === candidate)) ?? 'completed';
+  return <ToolDisclosure title="思考过程" status={status} subtitle={`${activities.length} 项 · ${statusLabel(status)}`}>
+    {activities.map((message) => <div className="tool-activity-entry" key={message.id}>
+      <div className={`tool-activity-label tool-${message.status || 'completed'}`}>
+        <strong>{message.title || '命令'}</strong><span>{statusLabel(message.status)}</span>
+      </div>
+      <ToolOutput message={message} />
+    </div>)}
+  </ToolDisclosure>;
+}
+
+function MessageList({ thread, start }: { thread: ThreadDetail; start: number }) {
+  const activitiesByTurn = new Map<string, ChatMessage[]>();
+  const activityGroups = new Map<string, string>();
+  let turn = 'history';
+  for (const message of thread.messages) {
+    if (message.turnId) turn = `turn:${message.turnId}`;
+    else if (message.role === 'user') turn = `user:${message.id}`;
+    if (!isTurnActivity(message)) continue;
+    const activities = activitiesByTurn.get(turn);
+    if (activities) activities.push(message);
+    else activitiesByTurn.set(turn, [message]);
+    activityGroups.set(message.id, turn);
+  }
+
+  const rendered = new Set<string>();
+  return <>{thread.messages.slice(start).map((message) => {
+    const group = activityGroups.get(message.id);
+    if (!group) return <MessageView key={message.id} message={message} threadId={thread.id} workspaceRoot={thread.cwd} />;
+    if (rendered.has(group)) return null;
+    rendered.add(group);
+    return <TurnActivity key={`${thread.id}:${group}`} activities={activitiesByTurn.get(group)!} />;
+  })}</>;
+}
+
 function MessageView({ message, threadId, workspaceRoot = '' }: { message: ChatMessage; threadId: string; workspaceRoot?: string }) {
+  if (message.activityCount !== undefined) {
+    return <div className="tool-card tool-activity-summary">
+      <span className="tool-icon"><TerminalWindow size={16} aria-hidden="true" /></span>
+      <span className="tool-summary-copy"><strong>思考过程</strong><small>{message.activityCount} 项</small></span>
+    </div>;
+  }
   if (message.role === 'tool') {
-    return (
-      <details className={`tool-card tool-${message.status || 'completed'}`}>
-        <summary>
-          <span className="tool-icon"><TerminalWindow size={16} /></span>
-          <span className="tool-summary-copy"><strong>{message.title || '执行详情'}</strong><small>{statusLabel(message.status)}</small></span>
-          <span className="tool-chevron">⌄</span>
-        </summary>
-        <div className="tool-body">
-          {message.command && <div className="tool-command"><code>{message.command}</code><CopyButton value={message.command} label="复制命令" /></div>}
-          {message.text && <pre className="tool-output">{message.text}</pre>}
-          {message.exitCode !== undefined && message.exitCode !== null && <p className="exit-code">退出码：{message.exitCode}</p>}
-        </div>
-      </details>
-    );
+    return <ToolDisclosure title={message.title || '执行详情'} status={message.status} subtitle={statusLabel(message.status)}><ToolOutput message={message} /></ToolDisclosure>;
   }
 
   if (message.role === 'user') {
@@ -454,15 +504,34 @@ function MessageView({ message, threadId, workspaceRoot = '' }: { message: ChatM
 
   return (
     <article className="assistant-message">
-      <div className="markdown-body"><MarkdownBody text={message.text} threadId={threadId} messageId={message.id} workspaceRoot={workspaceRoot} /></div>
+      <div className="markdown-body">
+        {splitVisualizationMessage(message.text).map((part, index) => {
+          if ('text' in part) return <MarkdownBody key={index} text={part.text} threadId={threadId} messageId={message.id} workspaceRoot={workspaceRoot} />;
+          if (message.status === 'running' || message.role !== 'assistant') return null;
+          const { path, title } = part.visualization;
+          const query = new URLSearchParams({ messageId: message.id, src: path });
+          const src = appPath(`/api/threads/${encodeURIComponent(threadId)}/visualization?${query}`);
+          return <MessageVisualization key={src} src={src} title={title || path.split('/').at(-1) || '可视化'} />;
+        })}
+      </div>
       {message.status === 'running' && <div className="streaming-note"><span className="streaming-dot" />正在继续…</div>}
       <div className="message-actions"><CopyButton value={message.text} label="复制回复" />{message.status && message.status !== 'completed' && <span>{statusLabel(message.status)}</span>}</div>
     </article>
   );
 }
 
+function historyPageStart(messages: ChatMessage[], end: number, limit: number): number {
+  let start = end;
+  while (start > 0 && limit > 0) {
+    if (messages[--start]!.role !== 'tool') limit--;
+  }
+  while (start > 0 && messages[start - 1]!.role === 'tool') start--;
+  return start;
+}
+
 function SideHistory({ thread, children }: { thread?: ThreadDetail; children: React.ReactNode }) {
   const [limit, setLimit] = useState(MAX_VISIBLE_MESSAGES);
+  const start = thread ? historyPageStart(thread.messages, thread.messages.length, limit) : 0;
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const previousHeight = useRef<number | null>(null);
@@ -477,11 +546,11 @@ function SideHistory({ thread, children }: { thread?: ThreadDetail; children: Re
   return <div className="side-history" role="log" aria-label="侧边聊天消息" ref={list} onScroll={({ currentTarget: node }) => {
     follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
   }}>
-    {thread && thread.messages.length > limit && <button className="secondary-button load-older-messages" onClick={() => {
+    {start > 0 && <button className="secondary-button load-older-messages" onClick={() => {
       previousHeight.current = list.current?.scrollHeight ?? null;
       setLimit(limit + MAX_VISIBLE_MESSAGES);
     }}>加载更多</button>}
-    {thread?.messages.slice(-limit).map((message) => <MessageView key={message.id} message={message} threadId={thread.id} workspaceRoot={thread.cwd} />)}
+    {thread && <MessageList thread={thread} start={start} />}
     {children}
   </div>;
 }
@@ -1945,7 +2014,7 @@ export default function App() {
   }, [applyDeletedThread, applyStatus, auth, callApi, handleResyncEvent, handleUnauthorized, invalidateThreads, synchronizeHistory, updateThread]);
 
   const selectedThread = selectedId && !invalidatedThreadIds.has(selectedId) ? threadMap[selectedId] : null;
-  const defaultHistoryStart = selectedThread ? Math.max(0, selectedThread.messages.length - MAX_VISIBLE_MESSAGES) : 0;
+  const defaultHistoryStart = selectedThread ? historyPageStart(selectedThread.messages, selectedThread.messages.length, MAX_VISIBLE_MESSAGES) : 0;
   const selectedHistoryStartId = selectedThread ? messageWindowStartIds[selectedThread.id] : undefined;
   const selectedHistoryStartIndex = selectedThread && selectedHistoryStartId
     ? selectedThread.messages.findIndex((message) => message.id === selectedHistoryStartId)
@@ -2951,7 +3020,7 @@ export default function App() {
       }) || messages[0]
       : messages?.[0];
     if (anchor) historyScrollAnchorRef.current = { threadId: selectedThread.id, element: anchor, top: anchor.getBoundingClientRect().top };
-    const nextStart = Math.max(0, selectedHistoryStart - MAX_VISIBLE_MESSAGES);
+    const nextStart = historyPageStart(selectedThread.messages, selectedHistoryStart, MAX_VISIBLE_MESSAGES);
     const nextStartId = selectedThread.messages[nextStart]?.id;
     if (nextStartId) setMessageWindowStartIds((startIds) => ({ ...startIds, [selectedThread.id]: nextStartId }));
   };
@@ -3090,7 +3159,7 @@ export default function App() {
             <div className="message-column" role="log" aria-label="对话消息" aria-live="polite" aria-relevant="additions text">
               <div className="conversation-context"><span>{selectedThread.title || '新对话'}</span><span className="context-dot">·</span><code>{selectedThread.cwd}</code></div>
               {selectedHistoryStart > 0 && <button type="button" className="secondary-button load-older-messages" onClick={loadOlderMessages}>加载更多</button>}
-              {selectedThread.messages.slice(selectedHistoryStart).map((message) => <MessageView key={message.id} message={message} threadId={selectedThread.id} workspaceRoot={selectedThread.cwd} />)}
+              <MessageList thread={selectedThread} start={selectedHistoryStart} />
               {visiblePending.map((message) => <PendingMessageView key={message.id} message={message} />)}
               {interruptStates[selectedId] && <div className="assistant-working" role="status">
                 {selectedThread.activeTurnId !== interruptStates[selectedId].turnId ? '任务已结束。'

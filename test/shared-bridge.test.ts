@@ -75,6 +75,39 @@ async function until(assertion: () => boolean, message: string): Promise<void> {
 
 const missingRollout = (threadId: string) => ({ error: { code: -32000, message: `no rollout found for thread id ${threadId}` } });
 
+test('saved turns expose one activity count without command output or file changes', async (t) => {
+  const rawThread = { id: 'saved-activity', cwd: '/tmp', status: { type: 'idle' } };
+  const child = new FakeSharedChild(({ method, id, params }) => {
+    if (id === undefined) return;
+    let result: unknown = {};
+    if (method === 'thread/resume' || method === 'thread/read') result = { thread: rawThread };
+    if (method === 'thread/turns/list') result = { data: [{ id: 'saved-turn', status: 'completed' }] };
+    if (method === 'thread/items/list') {
+      result = params.cursor ? { data: [
+        { item: { id: 'command-1', type: 'commandExecution', command: 'private command', aggregatedOutput: 'private output' } },
+        { item: { id: 'prompt', type: 'userMessage', content: [{ type: 'text', text: 'saved question' }] } },
+      ] } : { nextCursor: 'prior-items', data: [
+        { item: { id: 'reply', type: 'agentMessage', text: 'saved answer' } },
+        { item: { id: 'file-1', type: 'fileChange', changes: [{ path: 'private-filename', diff: 'private diff' }] } },
+      ] };
+    }
+    child.send({ id, result });
+  });
+  const bridge = createBridge([child]);
+  t.after(() => bridge.disconnect());
+  await bridge.connect();
+  const preview = await bridge.getThreadPreview(rawThread.id);
+  const history = await bridge.getThread(rawThread.id);
+  const event = bridge.snapshotEvents().find((item) => item.type === 'thread');
+  assert.equal(event?.type, 'thread');
+  for (const snapshot of [preview, history, event.thread]) {
+    assert.deepEqual(snapshot.messages.map((item) => [item.role, item.text, item.activityCount]), [
+      ['user', 'saved question', undefined], ['tool', '', 2], ['assistant', 'saved answer', undefined],
+    ]);
+    assert.doesNotMatch(JSON.stringify(snapshot.messages), /private|command-1|file-1/);
+  }
+});
+
 test('fork hydrates native context without taking over or completing the source turn', async (t) => {
   const child = new FakeSharedChild(({ method, id }) => {
     if (id === undefined) return;

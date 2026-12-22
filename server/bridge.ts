@@ -4,9 +4,9 @@ import { readFile } from 'node:fs/promises';
 import { InitializationError, JsonRpcPeer, NO_RPC_RESPONSE, ProcessExitError, ProcessSpawnError, RpcError, RpcTransportError, SharedCodexConnectionError, connectCodex, type ChildFactory, type ChildLike, type RpcMessage } from './rpc.js';
 import type { ServerConfig } from './config.js';
 import type { StagedAttachment } from './attachment-store.js';
-import { isReconnectProgress } from '../shared/protocol.js';
+import { isReconnectProgress, isTurnActivity } from '../shared/protocol.js';
 import { DEFAULT_PERMISSION_MODE, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, type Approval, type ChatMessage, type ConnectionStatus, type ModelOption, type PermissionMode, type QueuedMessage, type ServerEvent, type ServiceTierForTurn, type ThreadDetail, type ThreadList, type ThreadStatusList, type ThreadStatusSummary, type ThreadSummary, type UploadedAttachment } from '../shared/protocol.js';
-import { appendDisplayText, enforceDisplayLimits, HISTORY_NOTICE_ID, limitDisplayText, markHistoryOmitted, MAX_THREAD_MESSAGES, TEXT_TRUNCATION_NOTICE } from './display-limits.js';
+import { appendDisplayText, enforceDisplayLimits, HISTORY_NOTICE_ID, limitDisplayText, markHistoryOmitted, MAX_THREAD_MESSAGES, TEXT_TRUNCATION_NOTICE, turnActivitySummary, webThreadSnapshot } from './display-limits.js';
 
 type AnyRecord = Record<string, any>;
 type PendingApproval = { requestId: string | number; threadId: string; kind: 'command' | 'file'; turnId?: string; itemId: string; approval: Approval; shared: boolean; resolve(decision: 'accept' | 'decline' | typeof NO_RPC_RESPONSE): void };
@@ -272,7 +272,7 @@ export class CodexBridge extends EventEmitter {
   snapshotEvents(): ServerEvent[] {
     return [
       { type: 'status', status: this.getStatus() },
-      ...[...this.threads.values()].map((thread) => ({ type: 'thread' as const, threadId: thread.id, thread: structuredClone(thread) })),
+      ...[...this.threads.values()].map((thread) => ({ type: 'thread' as const, threadId: thread.id, thread: webThreadSnapshot(thread) })),
       ...[...this.deletedThreads].map((threadId) => ({ type: 'thread-deleted' as const, threadId })),
     ];
   }
@@ -588,17 +588,17 @@ export class CodexBridge extends EventEmitter {
     this.threadPeers.set(thread.id, peer);
     this.saveSidebarStatus(thread.id, thread.activity ?? 'unknown', thread.lastTurnStatus === 'completed');
     this.publish(thread);
-    return structuredClone(thread);
+    return webThreadSnapshot(thread);
   }
 
   async getThread(threadId: string, requestedMode?: PermissionMode, refreshActivity = false): Promise<ThreadDetail> {
     if (refreshActivity && this.threads.has(threadId)) {
       await this.refreshThreadActivity(threadId);
-      return structuredClone(this.requireThread(threadId));
+      return webThreadSnapshot(this.requireThread(threadId));
     }
     const cached = this.threads.get(threadId);
     const refreshSharedSubscription = this.sharedConnection && Boolean(cached) && this.threadPeers.get(threadId) !== this.peer;
-    return this.loadThread(threadId, requestedMode, false, refreshSharedSubscription);
+    return webThreadSnapshot(await this.loadThread(threadId, requestedMode, false, refreshSharedSubscription));
   }
 
   /** Recheck the latest turn without resuming a session or submitting work. */
@@ -636,7 +636,7 @@ export class CodexBridge extends EventEmitter {
     }
     const cached = this.threads.get(threadId);
     const peer = this.peer;
-    if (cached && this.threadPeers.get(threadId) === peer) return { ...structuredClone(cached), readOnly: true };
+    if (cached && this.threadPeers.get(threadId) === peer) return { ...webThreadSnapshot(cached), readOnly: true };
     if (this.activeThreadPreviews >= 4) throw Object.assign(new Error('只读会话预览请求过多，请稍后重试。'), { statusCode: 429 });
     this.activeThreadPreviews += 1;
     const generation = this.connectionGeneration;
@@ -659,7 +659,7 @@ export class CodexBridge extends EventEmitter {
       await this.hydrateHistory(thread, raw, peer, generation, null, true);
       this.assertCurrentConnection(peer, generation);
       this.assertThreadAvailable(threadId);
-      return structuredClone(thread);
+      return webThreadSnapshot(thread);
     } finally { this.activeThreadPreviews -= 1; }
   }
 
@@ -1441,6 +1441,7 @@ export class CodexBridge extends EventEmitter {
     if (!cached) return;
     const snapshot = thread.messages;
     const snapshotById = new Map(snapshot.map((message) => [message.id, message]));
+    const summarizedTurns = new Set(snapshot.filter((message) => message.activityCount !== undefined).map((message) => message.turnId));
     const turnIds = this.messageTurnIds.get(thread.id);
     const confirmedItems = this.completedAssistantItemIds.get(thread.id);
     const snapshotCompletedAssistantTurns = new Set(snapshot
@@ -1459,6 +1460,7 @@ export class CodexBridge extends EventEmitter {
     for (const prior of cached.messages) {
       if (snapshotById.has(prior.id)) continue;
       const turnId = turnIds?.get(prior.id);
+      if (isTurnActivity(prior) && summarizedTurns.has(prior.turnId ?? turnId)) continue;
       // Once history has an authoritative completed assistant item for a turn,
       // do not resurrect an unfinished fragment from the live cache.
       if (prior.role === 'assistant' && turnId && snapshotCompletedAssistantTurns.has(turnId)
@@ -1562,6 +1564,8 @@ export class CodexBridge extends EventEmitter {
         newestTurn = false;
         if (typeof turn.id !== 'string' || !turn.id) continue;
 
+        const liveTurn = turnState === 'inProgress' || turnState === 'running';
+        let summary: ChatMessage | undefined;
         let itemCursor: string | null = null;
         const itemCursors = new Set<string>();
         let itemPages = 0;
@@ -1585,14 +1589,27 @@ export class CodexBridge extends EventEmitter {
             const item = asRecord(entry.item);
             const id = safeText(item.id, 160);
             if (!id || itemIds.has(id)) continue;
-            const message = this.itemToMessage(item, turn.id);
             itemIds.add(id);
+            const historicalActivity = !liveTurn && (item.type === 'commandExecution' || item.type === 'fileChange');
+            let message: ChatMessage | null;
+            if (historicalActivity) {
+              if (summary) {
+                const previous = thread.messages.indexOf(summary);
+                if (previous >= 0) thread.messages.splice(previous, 1);
+                summary.activityCount = (summary.activityCount ?? 0) + 1;
+              } else {
+                summary = turnActivitySummary(turn.id, 1);
+              }
+              message = summary;
+            } else {
+              message = this.itemToMessage(item, turn.id);
+            }
             if (message) {
               if (isNewestTurn && message.role === 'assistant' && message.status === 'completed') newestTurnHasCompletedAssistantItem = true;
-              if (hydrationBuffer && !hydrationBuffer.snapshots.has(message.id)) {
+              if (!historicalActivity && hydrationBuffer && !hydrationBuffer.snapshots.has(message.id)) {
                 hydrationBuffer.snapshots.set(message.id, { eventIndex: snapshotEventIndex, text: message.text });
               }
-              if (!previewOnly) this.trackMessageTurn(thread.id, message.id, turn.id);
+              if (!previewOnly && !historicalActivity) this.trackMessageTurn(thread.id, message.id, turn.id);
               if (!previewOnly && item.type === 'agentMessage' && succeeded) this.rememberCompletedAssistantItem(thread.id, message.id);
               thread.messages.unshift(message);
               enforceDisplayLimits(thread);
@@ -1881,10 +1898,15 @@ export class CodexBridge extends EventEmitter {
       if (itemId && delta) {
         if (currentTurn && method === 'item/agentMessage/delta') thread.retryMessage = undefined;
         const existing = thread.messages.find((entry) => entry.id === itemId);
-        if (existing) existing.text = appendDisplayText(existing.text, delta);
+        if (existing) {
+          existing.text = appendDisplayText(existing.text, delta);
+          if (turnId) existing.turnId ??= turnId;
+        }
         else {
           const role = method.includes('agentMessage') ? 'assistant' : 'tool';
-          thread.messages.push({ id: itemId, role, text: limitDisplayText(delta), status: 'running' });
+          const title = method === 'item/commandExecution/outputDelta' ? '命令'
+            : method === 'item/fileChange/outputDelta' ? '文件更改' : undefined;
+          thread.messages.push({ id: itemId, turnId, role, title, text: limitDisplayText(delta), status: 'running' });
         }
         this.trackMessageTurn(threadId, itemId, turnId);
         this.publish(thread);
@@ -1979,7 +2001,7 @@ export class CodexBridge extends EventEmitter {
     }
   }
 
-  private itemToMessage(item: AnyRecord, _turnId?: string, forcedStatus?: ChatMessage['status']): ChatMessage | null {
+  private itemToMessage(item: AnyRecord, turnId?: string, forcedStatus?: ChatMessage['status']): ChatMessage | null {
     const id = safeText(item.id, 160);
     const type = safeText(item.type, 80);
     if (!id) return null;
@@ -2030,11 +2052,11 @@ export class CodexBridge extends EventEmitter {
         attachments.push({ id: `history-image-${id}-${imageIndex}`, name: '图片附件', size: 0, mimeType: 'image/*', kind: 'image' });
       }
       const uniqueAttachments = [...new Map(attachments.map((attachment) => [attachment.id, attachment])).values()];
-      return { id, role: 'user', text: limitDisplayText(textParts.join('')), status, ...(uniqueAttachments.length ? { attachments: uniqueAttachments } : {}) };
+      return { id, turnId, role: 'user', text: limitDisplayText(textParts.join('')), status, ...(uniqueAttachments.length ? { attachments: uniqueAttachments } : {}) };
     }
-    if (type === 'agentMessage') return { id, role: 'assistant', text: limitDisplayText(textValue(item.text)), status };
+    if (type === 'agentMessage') return { id, turnId, role: 'assistant', text: limitDisplayText(textValue(item.text)), status };
     if (type === 'commandExecution') return {
-      id, role: 'tool', text: limitDisplayText(textValue(item.aggregatedOutput) || textValue(item.command)), status,
+      id, turnId, role: 'tool', text: limitDisplayText(textValue(item.aggregatedOutput) || textValue(item.command)), status,
       title: '命令', command: limitDisplayText(textValue(item.command)), exitCode: typeof item.exitCode === 'number' ? item.exitCode : null,
     };
     if (type === 'fileChange') {
@@ -2045,9 +2067,9 @@ export class CodexBridge extends EventEmitter {
         const diff = textValue(change.diff);
         return `${kind ? `${kind}: ` : ''}${path}${diff ? `\n${diff}` : ''}`;
       }).filter(Boolean);
-      return { id, role: 'tool', text: limitDisplayText(changes.length ? changes.join('\n\n') : '文件更改'), title: '文件更改', status };
+      return { id, turnId, role: 'tool', text: limitDisplayText(changes.length ? changes.join('\n\n') : '文件更改'), title: '文件更改', status };
     }
-    if (type === 'plan') return { id, role: 'assistant', text: limitDisplayText(textValue(item.text)), title: '计划', status };
+    if (type === 'plan') return { id, turnId, role: 'assistant', text: limitDisplayText(textValue(item.text)), title: '计划', status };
     // Deliberately omit raw reasoning, hidden tool payloads, and unrelated internal items.
     return null;
   }
@@ -2124,7 +2146,10 @@ export class CodexBridge extends EventEmitter {
   private upsertMessage(thread: ThreadDetail, message: ChatMessage): void {
     const index = thread.messages.findIndex((entry) => entry.id === message.id);
     if (index < 0) thread.messages.push(message);
-    else thread.messages[index] = { ...thread.messages[index], ...message };
+    else {
+      const previous = thread.messages[index]!;
+      thread.messages[index] = { ...previous, ...message, turnId: message.turnId ?? previous.turnId };
+    }
     thread.updatedAt = Date.now();
     this.trimMessages(thread);
     this.publish(thread);
@@ -2187,7 +2212,7 @@ export class CodexBridge extends EventEmitter {
     if (this.deletedThreads.has(thread.id)) return;
     enforceDisplayLimits(thread);
     this.remember(thread);
-    this.emitEvent({ type: 'thread', threadId: thread.id, thread: structuredClone(thread) });
+    this.emitEvent({ type: 'thread', threadId: thread.id, thread: webThreadSnapshot(thread) });
   }
 
   private emitEvent(event: ServerEvent): void { this.emit('event', event); }

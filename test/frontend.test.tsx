@@ -729,6 +729,31 @@ test('older conversation history reveals ten at a time and keeps revealed messag
   assert.match(responsiveStyles, /\.secondary-button\.load-older-messages \{[^}]*min-height: 44px/s, 'the centered history control keeps an adequate tap target');
 });
 
+test('history shows ten conversation messages per page regardless of the number of grouped tool entries', async () => {
+  const turns = Array.from({ length: 12 }, (_, index) => {
+    const turnId = `history-turn-${index}`;
+    return [
+      { id: `${turnId}-user`, turnId, role: 'user' as const, text: `历史提问 ${index}` },
+      { id: `${turnId}-summary`, turnId, role: 'tool' as const, activityCount: 12, text: '' },
+      { id: `${turnId}-assistant`, turnId, role: 'assistant' as const, text: `历史回复 ${index}` },
+    ];
+  });
+  await openDirectConversation(turns.flat());
+  const log = screen.getByRole('log', { name: '对话消息' });
+  const visible = () => [...log.querySelectorAll('.message-column > .user-message, .message-column > .assistant-message .markdown-body')].map((node) => node.textContent);
+  const dialogue = (start: number) => turns.slice(start).flatMap((turn) => turn.filter((message) => message.role !== 'tool').map((message) => message.text));
+  assert.deepEqual(visible(), dialogue(7));
+  assert.equal(log.querySelectorAll('.tool-card').length, 5);
+  assert.equal(log.querySelectorAll('.tool-activity-summary').length, 5);
+  assert.equal(log.querySelectorAll('details.tool-card').length, 0);
+  assert.ok(log.textContent?.includes('12 项'));
+  fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+  assert.deepEqual(visible(), dialogue(2));
+  fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+  assert.deepEqual(visible(), dialogue(0));
+  assert.equal(screen.queryByRole('button', { name: '加载更多' }), null);
+});
+
 test('loading older messages preserves the visible message anchor even when the control disappears', async () => {
   const messages = Array.from({ length: 12 }, (_, index) => ({ id: `anchor-history-${index}`, role: 'user' as const, text: `锚点消息 ${index}` }));
   await openDirectConversation(messages);
@@ -3390,6 +3415,46 @@ test('Markdown tables are contained in a keyboard-scrollable region', async () =
   assert.equal(region.querySelector('table')?.textContent?.includes('Name'), true);
 });
 
+test('a turn groups commands and file changes in one disclosure across progress, steering, and live updates', async () => {
+  const messages: ThreadDetail['messages'] = [
+    { id: 'older-input', role: 'user', text: '旧一轮' },
+    { id: 'older-command', role: 'tool', title: '命令', command: 'pwd', text: '/tmp' },
+    { id: 'input', role: 'user', turnId: 'turn-current', text: '当前一轮' },
+    { id: 'first-cmd', role: 'tool', turnId: 'turn-current', title: '命令', command: 'printf first', text: 'first output', exitCode: 0 },
+    { id: 'progress', role: 'assistant', turnId: 'turn-current', text: '正在处理' },
+    { id: 'steer', role: 'user', turnId: 'turn-current', text: '继续这一轮' },
+    { id: 'edit', role: 'tool', turnId: 'turn-current', title: '文件更改', text: 'example.txt' },
+    { id: 'second-cmd', role: 'tool', turnId: 'turn-current', title: '命令', command: 'printf second', text: 'second output', status: 'failed', exitCode: 2 },
+  ];
+  await openDirectConversation(messages);
+
+  const summary = await screen.findByText('3 项 · 未完成');
+  const group = summary.closest('details')!;
+  assert.ok(group);
+  assert.match(group.querySelector('summary')?.textContent ?? '', /思考过程/);
+  assert.equal(group.open, false);
+  fireEvent.click(summary);
+  assert.equal(group.open, true);
+  assert.deepEqual([...group.querySelectorAll('code')].map((node) => node.textContent), ['printf first', 'printf second']);
+  assert.match(group.textContent ?? '', /first output.*second output/s);
+  assert.match(group.textContent ?? '', /退出码：2/);
+  assert.equal(screen.getByText('文件更改').closest('details'), group);
+  assert.equal(screen.getByText('example.txt').closest('details'), group);
+  assert.notEqual(screen.getByText('pwd').closest('details'), group);
+
+  const live = [...messages, { id: 'second-edit', role: 'tool' as const, turnId: 'turn-current', title: '文件更改', text: 'second-file.txt', status: 'running' as const }];
+  await act(async () => { FakeEventSource.latest!.emit({ type: 'thread', thread: { ...detail('direct-thread', live), activeTurnId: 'turn-current' } }); });
+  assert.equal(screen.getByText('4 项 · 正在运行').closest('details'), group);
+  assert.equal(group.open, true);
+  assert.equal(screen.getByText('second-file.txt').closest('details'), group);
+});
+
+test('a round with only a file change still has a thought process disclosure', async () => {
+  await openDirectConversation([{ id: 'edit-only', role: 'tool', title: '文件更改', text: 'example.txt' }]);
+  const summary = await screen.findByText('思考过程');
+  assert.equal(screen.getByText('文件更改').closest('details'), summary.closest('details'));
+});
+
 test('StrictMode fenced code copies the exact payload through fallback, as do replies and commands', async () => {
   const writes: string[] = [];
   Object.defineProperty(dom.window.document, 'execCommand', {
@@ -3417,7 +3482,7 @@ test('StrictMode fenced code copies the exact payload through fallback, as do re
   fireEvent.click(screen.getByRole('button', { name: '复制回复' }));
   await waitFor(() => assert.deepEqual(writes, [code, `Code:\n\n\`\`\`ts\n${code}\n\`\`\`\n\n${reply}`]));
 
-  fireEvent.click(screen.getByText('执行命令'));
+  fireEvent.click(screen.getByText('思考过程'));
   fireEvent.click(screen.getByRole('button', { name: '复制命令' }));
   await waitFor(() => assert.deepEqual(writes, [code, `Code:\n\n\`\`\`ts\n${code}\n\`\`\`\n\n${reply}`, command]));
 });

@@ -8,6 +8,7 @@ import { createApp } from '../server/app.js';
 import { CodexBridge } from '../server/bridge.js';
 import { loadConfig } from '../server/config.js';
 import { extractMarkdownImageSources, messageReferencesImage, readOutputImage } from '../server/output-images.js';
+import { splitVisualizationMessage } from '../shared/visualization.js';
 import type { ThreadDetail } from '../shared/protocol.js';
 
 const TOKEN = '0123456789abcdef0123456789abcdef';
@@ -79,6 +80,47 @@ test('Markdown source extraction grants only exact image/link destinations, incl
   assert.equal(messageReferencesImage(adversarial, '/etc/passwd.png'), false, 'unbalanced Markdown brackets are scanned linearly and do not authorize arbitrary data');
   const balanced = `${'['.repeat(60_000)}${']'.repeat(60_000)} plain mention /etc/passwd.png`;
   assert.equal(messageReferencesImage(balanced, '/etc/passwd.png'), false, 'large balanced labels are bounded and do not grant arbitrary file reads');
+});
+
+test('visualization preview serves only assistant references in an isolated frame', async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'output-visualization-'));
+  const oldHome = process.env.HOME;
+  process.env.HOME = await realpath(home);
+  t.after(async () => {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    await rm(home, { recursive: true, force: true });
+  });
+  const directory = path.join(process.env.HOME, 'visualizations');
+  await mkdir(directory, { mode: 0o700 });
+  const source = path.join(directory, 'chart.html');
+  const link = path.join(directory, 'linked.html');
+  const outside = path.join(process.env.HOME, 'outside.html');
+  await writeFile(source, '<div>Chart</div><script>document.body.dataset.loaded = "yes"</script>', { mode: 0o600 });
+  await writeFile(outside, '<div>Outside</div>', { mode: 0o600 });
+  await symlink(outside, link);
+  const marker = (file: string) => `visualize${JSON.stringify({ path: file })}`;
+  const reply = `Before\n\n${marker(source)}\n\nAfter\n\n\`\`\`\n${marker(link)}\n\`\`\``;
+  assert.equal(splitVisualizationMessage(reply).filter((part) => 'visualization' in part).length, 1);
+  const bridge = new FakeImageBridge(process.env.HOME, reply);
+  const client = await serve(t, bridge);
+  const get = (file: string, headers: Record<string, string> = { cookie: client.cookie }) => {
+    const query = new URLSearchParams({ messageId: 'assistant-1', src: file });
+    return fetch(`${client.base}/api/threads/thread-1/visualization?${query}`, { headers });
+  };
+  assert.equal((await get(source, {})).status, 401);
+  assert.equal((await get(link)).status, 403);
+  const preview = await get(source);
+  assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.match(preview.headers.get('content-security-policy') ?? '', /default-src 'none'.*sandbox allow-scripts$/);
+  assert.match(await preview.text(), /<div>Chart<\/div>/);
+  bridge.snapshot.messages[0]!.text = [marker(outside), marker(link)].join('\n');
+  assert.equal((await get(outside)).status, 403);
+  assert.equal((await get(link)).status, 404);
+  bridge.snapshot.messages[0]!.text = marker(source);
+  bridge.snapshot.messages[0]!.role = 'user';
+  assert.equal((await get(source)).status, 403);
 });
 
 test('output image endpoint is authenticated, read-only, cwd-scoped, MIME checked, and snapshot-gated', async (t) => {

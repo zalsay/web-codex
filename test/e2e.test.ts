@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { after, test } from 'node:test';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import type { ChatMessage } from '../shared/protocol.js';
 
 const FIXTURE_PATH = realpathSync(path.resolve('test/fixtures/e2e-codex.mjs'));
 const STARTUP_TIMEOUT_MS = 8_000;
@@ -17,7 +18,7 @@ type ServerEvent = {
   thread?: {
     activeTurnId: string | null;
     approvals: Array<{ id: string; kind: string; command?: string }>;
-    messages: Array<{ id: string; role: string; text: string; status?: string }>;
+    messages: ChatMessage[];
     [key: string]: unknown;
   };
 };
@@ -287,13 +288,19 @@ test('real HTTP and SSE flow preserves auth, Codex policies, approvals, history,
       && event.thread.messages.some((message) => message.id === `assistant-${turnId}` && message.role === 'assistant' && message.status === 'completed'),
   );
   const approvedUserBubbles = completedEvent.thread!.messages.filter((message) => message.role === 'user' && message.text === prompt);
-  assert.ok(completedEvent.thread!.messages.some((message) => message.role === 'tool' && message.text.includes('fixture approval')));
+  const activity = completedEvent.thread!.messages.find((message) => message.activityCount === 1);
+  assert.ok(activity, 'the completed turn keeps its activity count');
+  assert.equal(activity.text, '');
+  assert.equal(JSON.stringify(completedEvent.thread!.messages).includes('fixture approval'), false);
   assert.ok(completedEvent.thread!.messages.some((message) => message.role === 'assistant' && message.text.includes('模拟器已收到中文问题')));
   assert.equal(completedEvent.thread!.approvals.length, 0);
 
   const onRequestHistory = await request(`/api/threads/${encodeURIComponent(created.id)}?mode=on-request`, {}, cookie);
   assert.equal(onRequestHistory.status, 200, `on-request history retrieval failed: ${JSON.stringify(await onRequestHistory.clone().json())}`);
-  assert.equal((await onRequestHistory.json() as { permissionMode: string }).permissionMode, 'on-request');
+  const history = await onRequestHistory.json() as { permissionMode: string; messages: Array<{ activityCount?: number }> };
+  assert.equal(history.permissionMode, 'on-request');
+  assert.ok(history.messages.some((message) => message.activityCount === 1));
+  assert.equal(JSON.stringify(history.messages).includes('fixture approval'), false);
 
   const interruptResponse = await request(`/api/threads/${encodeURIComponent(created.id)}/messages`, {
     method: 'POST', body: JSON.stringify({ text: '请停止这个任务', mode: 'full-access' }),

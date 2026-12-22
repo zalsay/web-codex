@@ -58,14 +58,20 @@ export function isPermissionMode(value: unknown): value is PermissionMode {
 
 export type ChatMessage = {
   id: string;
+  turnId?: string;
   role: 'user' | 'assistant' | 'tool';
   text: string;
   status?: 'running' | 'completed' | 'failed' | 'interrupted';
   title?: string;
+  activityCount?: number;
   command?: string;
   exitCode?: number | null;
   attachments?: UploadedAttachment[];
 };
+
+export function isTurnActivity(message: ChatMessage): boolean {
+  return message.role === 'tool' && (Boolean(message.command) || message.title === '命令' || message.title === '文件更改');
+}
 
 export type Approval = {
   id: string;
