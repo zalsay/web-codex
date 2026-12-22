@@ -34,6 +34,8 @@ const MAX_SIDEBAR_STATUS_CONCURRENCY = 4;
 const MAX_SIDEBAR_STATUS_CACHE = 128;
 const MAX_MODEL_ID = 200;
 const MAX_EFFORT = 80;
+const MIN_DELTA_INTERVAL_MS = 250;
+const STREAM_SNAPSHOT_BYTES_PER_SECOND = 512 * 1024;
 const THREAD_WRITER_CONFLICT_CODE = -32600;
 const THREAD_WRITER_CONFLICT_MESSAGE = '此对话正由另一个 Codex 客户端使用。请稍后重新检查，再继续操作。';
 
@@ -109,6 +111,10 @@ export class CodexBridge extends EventEmitter {
   private connecting?: Promise<ConnectionStatus>;
   private status: ConnectionStatus;
   private readonly threads = new Map<string, ThreadDetail>();
+  private readonly savedMessageIds = new WeakMap<ThreadDetail, ReadonlySet<string>>();
+  private readonly pendingDeltaSnapshots = new Map<string, NodeJS.Timeout>();
+  private readonly snapshotEpoch = randomBytes(12).toString('hex');
+  private snapshotSequence = 0;
   private readonly sidebarStatusSnapshots = new Map<string, SidebarStatusSnapshot>();
   private readonly sidebarStatusReadIds = new Set<string>();
   private readonly sidebarStatusChangedIds = new Set<string>();
@@ -291,6 +297,7 @@ export class CodexBridge extends EventEmitter {
 
   async disconnect(): Promise<ConnectionStatus> {
     this.pauseQueuedMessages('Queue paused because the Codex connection was disconnected.');
+    this.cancelDeltaSnapshots();
     this.connectionGeneration += 1;
     for (const thread of this.threads.values()) thread.activity = 'unknown';
     for (const [threadId, snapshot] of this.sidebarStatusSnapshots) {
@@ -545,6 +552,7 @@ export class CodexBridge extends EventEmitter {
       pending.resolve(NO_RPC_RESPONSE);
     }
     this.threads.delete(threadId);
+    this.cancelDeltaSnapshot(threadId);
     this.loadedWorkspaceCwds.delete(threadId);
     this.threadPeers.delete(threadId);
     this.locallyStartedThreadPeers.delete(threadId);
@@ -1357,6 +1365,7 @@ export class CodexBridge extends EventEmitter {
       if (this.connectedPeer === peer) this.connectedPeer = undefined;
       this.child = undefined;
       this.pauseQueuedMessages('Queue paused because the Codex connection was lost.');
+      this.cancelDeltaSnapshots();
       const shared = child.shared === true;
       this.sharedConnection = false;
       this.threadPeers.clear();
@@ -1469,7 +1478,9 @@ export class CodexBridge extends EventEmitter {
   private mergeCachedMessages(thread: ThreadDetail, cached?: ThreadDetail): void {
     if (!cached) return;
     const snapshot = thread.messages;
-    const snapshotById = new Map(snapshot.map((message) => [message.id, message]));
+    const snapshotPositions = new Map(snapshot.map((message, index) => [message.id, index]));
+    const cachedById = new Map(cached.messages.map((message) => [message.id, message]));
+    const previousSavedIds = this.savedMessageIds.get(cached);
     const summarizedTurns = new Set(snapshot.filter((message) => message.activityCount !== undefined).map((message) => message.turnId));
     const turnIds = this.messageTurnIds.get(thread.id);
     const confirmedItems = this.completedAssistantItemIds.get(thread.id);
@@ -1477,8 +1488,10 @@ export class CodexBridge extends EventEmitter {
       .filter((message) => confirmedItems?.has(message.id))
       .map((message) => turnIds?.get(message.id))
       .filter((turnId): turnId is string => Boolean(turnId && this.successfulTurns.has(turnKey(thread.id, turnId)))));
-    const merged = snapshot.map((message) => {
-      const prior = cached.messages.find((candidate) => candidate.id === message.id);
+    const savedTurnEnds = new Map<string, number>();
+    const merged = snapshot.map((message, index) => {
+      if (message.turnId) savedTurnEnds.set(message.turnId, index + 1);
+      const prior = cachedById.get(message.id);
       if (!prior) return message;
       const text = prior.text.length > message.text.length ? prior.text : message.text;
       const terminalStatus = (value: ChatMessage['status']) => value === 'completed' || value === 'failed' || value === 'interrupted';
@@ -1486,17 +1499,34 @@ export class CodexBridge extends EventEmitter {
         : terminalStatus(prior.status) ? prior.status : message.status ?? prior.status;
       return { ...prior, ...message, text, status };
     });
-    for (const prior of cached.messages) {
-      if (snapshotById.has(prior.id)) continue;
-      const turnId = turnIds?.get(prior.id);
-      if (isTurnActivity(prior) && summarizedTurns.has(prior.turnId ?? turnId)) continue;
+    let lastSavedIndex = -1;
+    for (const [index, { id }] of cached.messages.entries()) {
+      if (id !== HISTORY_NOTICE_ID && (previousSavedIds?.has(id) || snapshotPositions.has(id))) lastSavedIndex = index;
+    }
+    const pendingByPosition = new Map<number, ChatMessage[]>();
+    for (const [index, prior] of cached.messages.entries()) {
+      // The current history window decides which saved messages are visible.
+      // A saved entry that fell out of the window must never become live output.
+      if (prior.id === HISTORY_NOTICE_ID || snapshotPositions.has(prior.id) || previousSavedIds?.has(prior.id)) continue;
+      const turnId = prior.turnId ?? turnIds?.get(prior.id);
+      if (isTurnActivity(prior) && summarizedTurns.has(turnId)) continue;
       // Once history has an authoritative completed assistant item for a turn,
       // do not resurrect an unfinished fragment from the live cache.
       if (prior.role === 'assistant' && turnId && snapshotCompletedAssistantTurns.has(turnId)
         && !confirmedItems?.has(prior.id)) continue;
-      merged.push(prior);
+      const turnEnd = turnId ? savedTurnEnds.get(turnId) : undefined;
+      if (turnEnd === undefined && index <= lastSavedIndex && (!turnId || turnId !== thread.activeTurnId)) continue;
+      // Keep an unpersisted item beside the next known item in its turn. Only
+      // the live tail of the cache can extend the end of the saved transcript.
+      const nextSaved = turnEnd === undefined ? undefined : cached.messages.slice(index + 1)
+        .find((entry) => entry.turnId === turnId && snapshotPositions.has(entry.id));
+      const position = nextSaved ? snapshotPositions.get(nextSaved.id)! : turnEnd ?? snapshot.length;
+      const pending = pendingByPosition.get(position);
+      if (pending) pending.push(prior);
+      else pendingByPosition.set(position, [prior]);
     }
-    thread.messages = merged;
+    thread.messages = merged.flatMap((message, index) => [...(pendingByPosition.get(index) ?? []), message]);
+    thread.messages.push(...(pendingByPosition.get(merged.length) ?? []));
     this.trimMessages(thread);
   }
 
@@ -1676,6 +1706,7 @@ export class CodexBridge extends EventEmitter {
     if (omitted) markHistoryOmitted(thread);
     thread.lastTurnStatus = newestTurnIsCompleted && newestTurnHasCompletedAssistantItem ? 'completed' : undefined;
     enforceDisplayLimits(thread);
+    if (!previewOnly) this.savedMessageIds.set(thread, new Set(thread.messages.map(({ id }) => id)));
     const runtimeState = safeText(asRecord(rawThread.status).type, 40);
     if (previewOnly || thread.readOnly) thread.activeTurnId = null;
     else if (runtimeState === 'active' && lastActive && typeof lastActive.id === 'string') thread.activeTurnId = lastActive.id;
@@ -1929,10 +1960,13 @@ export class CodexBridge extends EventEmitter {
       const itemId = safeText(params.itemId, 160);
       const delta = textValue(params.delta).slice(skipDeltaChars);
       if (itemId && delta) {
+        const previousRetry = thread.retryMessage;
         if (currentTurn && method === 'item/agentMessage/delta') thread.retryMessage = undefined;
         const existing = thread.messages.find((entry) => entry.id === itemId);
         if (existing) {
-          existing.text = appendDisplayText(existing.text, delta);
+          const text = appendDisplayText(existing.text, delta);
+          if (text === existing.text && (!turnId || existing.turnId) && previousRetry === thread.retryMessage) return;
+          existing.text = text;
           if (turnId) existing.turnId ??= turnId;
         }
         else {
@@ -1942,7 +1976,7 @@ export class CodexBridge extends EventEmitter {
           thread.messages.push({ id: itemId, turnId, role, title, text: limitDisplayText(delta), status: 'running' });
         }
         this.trackMessageTurn(threadId, itemId, turnId);
-        this.publish(thread);
+        this.publish(thread, true);
       }
       return;
     }
@@ -2156,6 +2190,7 @@ export class CodexBridge extends EventEmitter {
       });
       if (!oldest) break;
       this.threads.delete(oldest);
+      this.cancelDeltaSnapshot(oldest);
       this.loadedWorkspaceCwds.delete(oldest);
       this.threadPeers.delete(oldest);
       this.locallyStartedThreadPeers.delete(oldest);
@@ -2241,11 +2276,38 @@ export class CodexBridge extends EventEmitter {
     this.emitEvent({ type: 'error', message: clip(message, 500) });
   }
 
-  private publish(thread: ThreadDetail): void {
+  private publish(thread: ThreadDetail, batchDelta = false): void {
     if (this.deletedThreads.has(thread.id)) return;
     enforceDisplayLimits(thread);
+    thread.revision = { epoch: this.snapshotEpoch, sequence: ++this.snapshotSequence };
     this.remember(thread);
-    this.emitEvent({ type: 'thread', threadId: thread.id, thread: webThreadSnapshot(thread) });
+    if (!batchDelta) {
+      this.cancelDeltaSnapshot(thread.id);
+      this.emitEvent({ type: 'thread', threadId: thread.id, thread: webThreadSnapshot(thread) });
+      return;
+    }
+    if (this.pendingDeltaSnapshots.has(thread.id) || this.threads.get(thread.id) !== thread) return;
+    // Each frame carries a full conversation. Pace larger snapshots so a writable
+    // local proxy socket cannot queue many seconds of duplicate history.
+    const bytes = Buffer.byteLength(JSON.stringify(webThreadSnapshot(thread)));
+    const delay = Math.max(MIN_DELTA_INTERVAL_MS, Math.ceil(bytes * 1000 / STREAM_SNAPSHOT_BYTES_PER_SECOND));
+    const timer = setTimeout(() => {
+      this.pendingDeltaSnapshots.delete(thread.id);
+      if (this.threads.get(thread.id) !== thread || this.deletedThreads.has(thread.id)) return;
+      this.emitEvent({ type: 'thread', threadId: thread.id, thread: webThreadSnapshot(thread) });
+    }, delay);
+    timer.unref();
+    this.pendingDeltaSnapshots.set(thread.id, timer);
+  }
+
+  private cancelDeltaSnapshot(threadId: string): void {
+    clearTimeout(this.pendingDeltaSnapshots.get(threadId));
+    this.pendingDeltaSnapshots.delete(threadId);
+  }
+
+  private cancelDeltaSnapshots(): void {
+    for (const timer of this.pendingDeltaSnapshots.values()) clearTimeout(timer);
+    this.pendingDeltaSnapshots.clear();
   }
 
   private emitEvent(event: ServerEvent): void { this.emit('event', event); }

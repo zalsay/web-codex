@@ -356,25 +356,37 @@ function ThemeToggle({ theme, onToggle, className = '' }: { theme: Theme; onTogg
 async function request<T>(url: string, init: ApiInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body !== undefined) headers.set('content-type', 'application/json');
-  const response = await fetch(appPath(url), {
-    ...init,
-    headers,
-    credentials: 'same-origin',
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  });
-  const result = response.status === 204 ? undefined : await response.json().catch(() => undefined);
-  if (!response.ok) {
-    const code = typeof result?.error === 'string' ? result.error : undefined;
-    const error = new Error(apiErrorMessage(code, `请求失败（${response.status}）`)) as ApiError;
-    error.status = response.status;
-    error.code = code;
-    throw error;
+  const path = url.split('?', 1)[0];
+  const canRetry = (init.method ?? 'GET') === 'GET' && path !== '/api/threads/status'
+    && /^\/api\/threads(?:\/[^/]+)?$/.test(path);
+
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(appPath(url), {
+        ...init,
+        headers,
+        credentials: 'same-origin',
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      });
+      const result = response.status === 204 ? undefined : await response.json().catch(() => undefined);
+      if (!response.ok) {
+        const code = typeof result?.error === 'string' ? result.error : undefined;
+        throw Object.assign(new Error(apiErrorMessage(code, `请求失败（${response.status}）`)), { status: response.status, code });
+      }
+      if (response.status !== 204 && result == null) {
+        throw Object.assign(new Error('服务端返回了空响应。'), { code: 'incomplete_json_response' });
+      }
+      return result as T;
+    } catch (reason) {
+      const { status, code } = (reason ?? {}) as ApiError;
+      if (!canRetry || attempt > 0 || init.signal?.aborted
+        || !(reason instanceof TypeError || code === 'incomplete_json_response' || status === 502 || status === 504)) throw reason;
+      // A gateway may deliver the headers before the upstream connection closes.
+      // Retry history reads once without replaying a write or an approval.
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+      init.signal?.throwIfAborted();
+    }
   }
-  // Empty 2xx bodies are valid for 204 (notably delete operations), but the
-  // other API routes all promise JSON. Do not let a malformed success become
-  // `undefined` and fail much later while rendering a thread's `id`.
-  if (response.status !== 204 && result == null) throw new Error('服务端返回了空响应。');
-  return result as T;
 }
 
 function apiErrorMessage(code: string | undefined, fallback: string): string {
@@ -1057,7 +1069,7 @@ export default function App() {
   const [invalidatedThreadIds, setInvalidatedThreadIds] = useState<Set<string>>(new Set());
   const historySyncRef = useRef<Promise<void> | null>(null);
   const historySyncGenerationRef = useRef<number | null>(null);
-  const synchronizeHistoryRef = useRef<(repeat?: boolean) => Promise<void>>(() => Promise.resolve());
+  const synchronizeHistoryRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const historySyncAgainRef = useRef(false);
   const historySyncTimerRef = useRef<number | null>(null);
   const historySyncStartedAtRef = useRef(0);
@@ -1440,6 +1452,11 @@ export default function App() {
       return false;
     }
     if (deletedThreadIdsRef.current.has(thread.id)) return false;
+    const previousDetail = threadMapRef.current[thread.id];
+    if (thread.revision && previousDetail?.revision && thread.revision.epoch === previousDetail.revision.epoch) {
+      const difference = thread.revision.sequence - previousDetail.revision.sequence;
+      if (difference < 0 || (difference === 0 && source === 'event')) return false;
+    }
     if (source === 'event') {
       threadVersions.current[thread.id] = (threadVersions.current[thread.id] || 0) + 1;
     } else if (expectedVersion !== undefined && (threadVersions.current[thread.id] || 0) !== expectedVersion) {
@@ -1452,7 +1469,6 @@ export default function App() {
       sidebarStatusesRef.current = nextStatuses;
       setSidebarStatuses(nextStatuses);
     }
-    const previousDetail = threadMapRef.current[thread.id];
     // Legacy snapshots replay the last retry counter even after output resumes.
     // Only retryMessage carries live progress with a reliable end signal.
     if (isReconnectProgress(thread.error)) thread = { ...thread, error: undefined };
@@ -1849,7 +1865,7 @@ export default function App() {
     if (threads.length > 0 && auth === 'signed-in' && status?.connected) sidebarStatusPollWakeRef.current?.();
   }, [auth, status?.connected, threads.length]);
 
-  const synchronizeHistory = useCallback((repeatIfRunning = false) => {
+  const synchronizeHistory = useCallback(({ repeatIfRunning = false, foreground = false } = {}) => {
     if (historySyncRef.current && authGenerationRef.current !== historySyncGenerationRef.current) {
       historySyncAgainRef.current = false;
       historySyncRef.current = null;
@@ -1861,14 +1877,17 @@ export default function App() {
     const generation = authGenerationRef.current;
     historySyncGenerationRef.current = generation;
     let sync!: Promise<void>;
+    let preserveCurrent = foreground;
     sync = (async () => {
       do {
+        const recover = !preserveCurrent;
+        preserveCurrent = false;
         historySyncAgainRef.current = false;
         historySyncStartedAtRef.current = Date.now();
         if (authGenerationRef.current !== generation || authRef.current !== 'signed-in') return;
         const knownIds = new Set([...threadsRef.current.map((thread) => thread.id), ...Object.keys(threadMapRef.current)]);
         if (selectedIdRef.current) knownIds.add(selectedIdRef.current);
-        invalidateThreads(knownIds, true);
+        if (recover) invalidateThreads(knownIds, true);
         const syncSelection = selectedIdRef.current;
         const versionsAtStart = { ...threadVersions.current };
         const statusVersionAtStart = statusVersion.current;
@@ -1916,7 +1935,7 @@ export default function App() {
           const selected = selectedIdRef.current;
           if (selected && currentStatus.connected && !deletedThreadIdsRef.current.has(selected)) {
             const expectedVersion = threadVersions.current[selected] || 0;
-            setLoadingThreadId(selected);
+            if (recover) setLoadingThreadId(selected);
             try {
               const thread = await callThreadDetail(`/api/threads/${encodeURIComponent(selected)}?mode=${permissionModeRef.current}`);
               if (authGenerationRef.current !== generation || authRef.current !== 'signed-in') return;
@@ -1926,12 +1945,12 @@ export default function App() {
               if (Number((reason as ApiError)?.status) === 404 && (reason as Error).message === '该对话已被删除。'
                 && (threadVersions.current[selected] || 0) === (expectedVersion || 0)
                 && !deletedThreadIdsRef.current.has(selected)) applyDeletedThread(selected);
-              else if ((threadVersions.current[selected] || 0) === expectedVersion && selectedIdRef.current === selected) {
+              else if (recover && (threadVersions.current[selected] || 0) === expectedVersion && selectedIdRef.current === selected) {
                 setFailedThreadId(selected);
                 throw reason;
               }
             } finally {
-              if (authGenerationRef.current === generation && selectedIdRef.current === selected) {
+              if (recover && authGenerationRef.current === generation && selectedIdRef.current === selected) {
                 setLoadingThreadId((current) => current === selected ? null : current);
               }
             }
@@ -1943,7 +1962,7 @@ export default function App() {
             setGlobalError(`实时流中有 ${unreportedErrors} 个错误通知未能逐条送达；历史和当前会话已重新读取。${detail}`);
           }
         } catch (reason) {
-          if (authGenerationRef.current === generation && authRef.current === 'signed-in') {
+          if (recover && authGenerationRef.current === generation && authRef.current === 'signed-in') {
             if (syncSelection && syncSelection === selectedIdRef.current
               && threadVersions.current[syncSelection] === versionsAtStart[syncSelection]) setFailedThreadId(syncSelection);
             if (Number((reason as ApiError)?.status) !== 401) setGlobalError(reason instanceof Error ? reason.message : '无法重新同步历史对话。');
@@ -1962,6 +1981,27 @@ export default function App() {
   }, [applyDeletedThread, applyStatus, callApi, callThreadDetail, handleUnauthorized, invalidateThreads, updateThread]);
 
   synchronizeHistoryRef.current = synchronizeHistory;
+
+  useEffect(() => {
+    if (auth !== 'signed-in') return;
+    let wasHidden = document.hidden;
+    const onVisibilityChange = () => {
+      if (document.hidden) wasHidden = true;
+      else if (wasHidden) {
+        wasHidden = false;
+        void synchronizeHistory({ foreground: true });
+      }
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && !document.hidden) void synchronizeHistory({ foreground: true });
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [auth, synchronizeHistory]);
 
   const handleResyncEvent = useCallback((event: Extract<ServerEvent, { type: 'resync' }>) => {
     const current = resyncNoticeRef.current;
@@ -1987,7 +2027,7 @@ export default function App() {
     const debounceMs = Math.max(150, 1000 - (Date.now() - historySyncStartedAtRef.current));
     historySyncTimerRef.current = window.setTimeout(() => {
       historySyncTimerRef.current = null;
-      void synchronizeHistory(true);
+      void synchronizeHistory({ repeatIfRunning: true });
     }, debounceMs);
   }, [applyDeletedThread, invalidateThreads, synchronizeHistory]);
 
@@ -2137,7 +2177,7 @@ export default function App() {
       if (authGenerationRef.current !== generation || authRef.current !== 'signed-in') return;
       setStreamConnected(true);
       if (initialOpen && !connectionLost) initialOpen = false;
-      else void synchronizeHistory(true).finally(() => { connectionLost = false; });
+      else void synchronizeHistory({ repeatIfRunning: true }).finally(() => { connectionLost = false; });
     };
     source.onerror = () => {
       if (authGenerationRef.current !== generation || authRef.current !== 'signed-in') return;
@@ -2167,7 +2207,7 @@ export default function App() {
             invalidateThreads(knownIds, true);
           } else if (statusInvalidatedThreadsRef.current) {
             statusInvalidatedThreadsRef.current = false;
-            void synchronizeHistory(true);
+            void synchronizeHistory({ repeatIfRunning: true });
           }
         } else if (event.type === 'thread') {
           updateThread(event.thread, 'event');

@@ -104,6 +104,8 @@ export type ThreadDetail = ThreadSummary & {
   messages: ChatMessage[];
   activeTurnId: string | null;
   approvals: Approval[];
+  /** Orders HTTP and SSE snapshots from the same Web backend process. */
+  revision?: { epoch: string; sequence: number };
   /** True when another Codex client owns the active writer; this snapshot is read-only. */
   readOnly?: boolean;
   /** Permission selected for the next turn; absent on older or external snapshots. */

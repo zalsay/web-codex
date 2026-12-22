@@ -2042,6 +2042,44 @@ test('header title follows the active thread summary, loaded snapshot, live snap
   assert.equal(title.textContent, '工作', 'new chat restores the fallback title');
 });
 
+test('returning to the tab refreshes history, retries a truncated detail, and ignores older SSE frames', async () => {
+  const id = 'resume-tab';
+  const old = {
+    ...detail(id, [{ id: 'previous', role: 'assistant', text: '页面原有的回复' }]),
+    revision: { epoch: 'backend', sequence: 1 },
+  };
+  const latest = {
+    ...detail(id, [{ id: 'latest', role: 'assistant', text: '从历史补回的最新回复' }]),
+    revision: { epoch: 'backend', sequence: 3 },
+  };
+  threadList = [summary(id, '当前会话')];
+  threadDetail = old;
+  dom.window.localStorage.setItem('mac-chat-selected-thread', id);
+  render(<App />);
+  await screen.findByText('页面原有的回复');
+  documentHidden = true;
+  await act(async () => { dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange')); });
+  threadList = [summary('new-elsewhere', '在另一端新建的会话'), ...threadList];
+  let reads = 0;
+  threadDetailHandler = async () => ++reads === 1
+    ? { ...response(undefined), json: async () => { throw new TypeError('response body closed'); } }
+    : response(latest);
+  documentHidden = false;
+  await act(async () => { dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange')); });
+  assert.ok(screen.getByText('页面原有的回复'), 'keep the current conversation visible during the refresh');
+  await screen.findByRole('button', { name: /^在另一端新建的会话$/ });
+  await screen.findByText('从历史补回的最新回复');
+  assert.equal(reads, 2);
+
+  await act(async () => {
+    FakeEventSource.latest!.emit({ type: 'thread', threadId: id, thread: {
+      ...old, revision: { epoch: 'backend', sequence: 2 },
+    } });
+  });
+  assert.ok(screen.getByText('从历史补回的最新回复'));
+  assert.equal(screen.queryByText('页面原有的回复'), null);
+});
+
 test('resync fail-closes stale approvals, reruns one coalesced read, and ignores the older in-flight snapshot', async () => {
   const stale = detail('resync-thread', [], [{ id: 'approval-old', threadId: 'resync-thread', kind: 'command', title: '旧审批', description: 'must not be actionable' }]);
   threadList = [summary('resync-thread', '待重同步')];

@@ -6,6 +6,7 @@ import { CodexBridge } from '../server/bridge.js';
 import { createApp } from '../server/app.js';
 import { loadConfig } from '../server/config.js';
 import { SharedCodexConnectionError, type ChildLike } from '../server/rpc.js';
+import type { ServerEvent } from '../shared/protocol.js';
 
 const TOKEN = '0123456789abcdef0123456789abcdef';
 const config = () => loadConfig({ TRANSPORT: 'local', CODEX_CWD: '/tmp', WEB_AUTH_TOKEN: TOKEN });
@@ -74,6 +75,41 @@ async function until(assertion: () => boolean, message: string): Promise<void> {
 }
 
 const missingRollout = (threadId: string) => ({ error: { code: -32000, message: `no rollout found for thread id ${threadId}` } });
+
+test('a burst of deltas publishes one current snapshot and completion cancels pending output', async (t) => {
+  const child = new FakeSharedChild();
+  const bridge = createBridge([child]);
+  t.after(() => bridge.disconnect());
+  await bridge.connect();
+  const threadId = 'stream-burst';
+  const turnId = 'burst-turn';
+  const itemId = 'burst-reply';
+  await bridge.getThread(threadId);
+  child.notify('turn/started', { threadId, turn: { id: turnId } });
+  const events: Extract<ServerEvent, { type: 'thread' }>[] = [];
+  bridge.on('event', (event: ServerEvent) => {
+    if (event.type === 'thread') events.push(event);
+  });
+
+  const piece = 'x'.repeat(1024);
+  for (let index = 0; index < 64; index++) {
+    child.notify('item/agentMessage/delta', { threadId, turnId, itemId, delta: piece });
+  }
+  assert.equal(events.length, 0, 'deltas do not emit full snapshots immediately');
+  const httpSnapshot = await bridge.getThread(threadId);
+  assert.equal(httpSnapshot.messages.at(-1)?.text, piece.repeat(64));
+  await delay(350);
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.thread.messages.at(-1)?.text, piece.repeat(64));
+  assert.deepEqual(events[0]?.thread.revision, httpSnapshot.revision);
+
+  child.notify('item/agentMessage/delta', { threadId, turnId, itemId, delta: 'pending' });
+  child.notify('item/completed', { threadId, turnId, item: { type: 'agentMessage', id: itemId, text: '最终回复' } });
+  assert.equal(events.at(-1)?.thread.messages.at(-1)?.text, '最终回复');
+  assert.ok(events.at(-1)!.thread.revision!.sequence > httpSnapshot.revision!.sequence);
+  await delay(350);
+  assert.equal(events.length, 2, 'the completion replaces the pending progress frame');
+});
 
 test('saved turns expose one activity count without command output or file changes', async (t) => {
   const rawThread = { id: 'saved-activity', cwd: '/tmp', status: { type: 'idle' } };
@@ -609,6 +645,49 @@ test('completed history hydration does not reattach a cache-only assistant fragm
   await bridge.connect();
   const hydrated = await bridge.getThread(threadId);
   assert.deepEqual(hydrated.messages.map(({ id, text }) => [id, text]), [['saved-answer', '正式回复']]);
+});
+
+test('history refresh never appends older saved messages from cache and preserves the live order', async (t) => {
+  const threadId = 'ordered-history';
+  const prompt = (id: string) => ({ id, type: 'userMessage', content: [{ type: 'text', text: id }] });
+  const answer = (id: string) => ({ id, type: 'agentMessage', text: id });
+  let refreshed = false;
+  const child = new FakeSharedChild(({ id, method, params }) => {
+    if (id === undefined) return;
+    let result: unknown = {};
+    if (method === 'thread/resume') result = { thread: { id: threadId, cwd: '/tmp', status: { type: 'idle' } } };
+    if (method === 'thread/turns/list') {
+      const turns = refreshed ? ['middle-turn', 'anchor-turn'] : ['anchor-turn', 'old-turn'];
+      result = { data: turns.map((turnId) => ({ id: turnId, status: 'completed' })) };
+    }
+    if (method === 'thread/items/list') {
+      const items = params.turnId === 'middle-turn' ? [answer('middle-answer'), prompt('middle-prompt')]
+        : [prompt(params.turnId === 'anchor-turn' ? 'anchor-prompt' : 'old-prompt')];
+      result = { data: items.map((item) => ({ item })) };
+    }
+    child.send({ id, result });
+  });
+  const bridge = createBridge([child]);
+  t.after(() => bridge.disconnect());
+  await bridge.connect();
+  const initial = await bridge.getThread(threadId);
+  assert.deepEqual(initial.messages.map(({ id }) => id), ['old-prompt', 'anchor-prompt']);
+  child.notify('turn/started', { threadId, turn: { id: 'middle-turn' } });
+  for (const item of [prompt('middle-prompt'), prompt('middle-follow-up'), answer('middle-answer')]) {
+    child.notify('item/completed', { threadId, turnId: 'middle-turn', item });
+  }
+  child.notify('turn/completed', { threadId, turn: { id: 'middle-turn', status: 'completed' } });
+  child.notify('turn/started', { threadId, turn: { id: 'latest-turn' } });
+  child.notify('item/completed', { threadId, turnId: 'latest-turn', item: prompt('latest-prompt') });
+  child.notify('turn/completed', { threadId, turn: { id: 'latest-turn', status: 'completed' } });
+
+  refreshed = true;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const restored = await bridge.getThread(threadId);
+    assert.deepEqual(restored.messages.map(({ id }) => id), [
+      'anchor-prompt', 'middle-prompt', 'middle-follow-up', 'middle-answer', 'latest-prompt',
+    ]);
+  }
 });
 
 test('sidebar status reads discover unselected running and successful threads without resuming them', async (t) => {
