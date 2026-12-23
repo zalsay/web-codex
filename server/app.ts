@@ -6,6 +6,7 @@ import type { ServerConfig } from './config.js';
 import { CodexBridge, type BridgeOptions } from './bridge.js';
 import { AttachmentStore } from './attachment-store.js';
 import { SseOutbox } from './sse-outbox.js';
+import { TerminalManager } from './terminal.js';
 import { listWorkspaceDirectory, readWorkspaceFile } from './workspace-files.js';
 import { createProject, listProjects } from './projects.js';
 import { messageReferencesImage, readOutputImage } from './output-images.js';
@@ -304,6 +305,7 @@ export function createApp(options: AppOptions): App {
   const { config } = options;
   const bridge = options.bridge ?? new CodexBridge(config, options.bridgeOptions);
   const attachmentStore = new AttachmentStore();
+  const terminals = new TerminalManager();
   const sessions = new Map<string, Session>();
   const attempts = new Map<string, RateEntry>();
   const subscribers = new Set<Subscriber>();
@@ -337,6 +339,7 @@ export function createApp(options: AppOptions): App {
     const now = Date.now();
     for (const [id, session] of sessions) if (session.expiresAt <= now) {
       sessions.delete(id);
+      terminals.closeOwner(id);
       bridge.cancelQueuedMessagesByOwner(id);
       void attachmentStore.removeOwner(id);
     }
@@ -349,6 +352,7 @@ export function createApp(options: AppOptions): App {
     const session = sessions.get(id);
     if (!session || session.expiresAt <= Date.now()) {
       sessions.delete(id);
+      terminals.closeOwner(id);
       bridge.cancelQueuedMessagesByOwner(id);
       void attachmentStore.removeOwner(id);
       return undefined;
@@ -431,6 +435,33 @@ export function createApp(options: AppOptions): App {
 
         const authenticated = getSession(request);
         if (!authenticated) { json(response, 401, { error: 'Authentication required' }); return; }
+        if (url.pathname === '/api/terminals' && request.method === 'POST') {
+          if (config.transport !== 'local' || !bridge.getStatus().connected) throw Object.assign(new Error('终端需要本机 Codex 连接。'), { statusCode: 409 });
+          const body = jsonObject(await readJson(request));
+          if (typeof body.threadId !== 'string') throw Object.assign(new Error('请选择主会话。'), { statusCode: 400 });
+          const cwd = bridge.getThreadWorkspace(body.threadId);
+          if (!cwd) throw Object.assign(new Error('无法确定当前会话的工作目录。'), { statusCode: 404 });
+          const id = terminals.create(authenticated[0], cwd, authenticated[1].expiresAt, body.cols as number, body.rows as number);
+          json(response, 201, { id }); return;
+        }
+        const terminalRoute = /^\/api\/terminals\/([A-Za-z0-9_-]+)(?:\/(events|input|resize))?$/.exec(url.pathname);
+        if (terminalRoute) {
+          const [, id, action] = terminalRoute;
+          if (action === 'events' && request.method === 'GET') {
+            const lastEventId = request.headers['last-event-id'];
+            terminals.attach(authenticated[0], id!, response, typeof lastEventId === 'string' ? lastEventId : undefined); return;
+          }
+          if (!action && request.method === 'DELETE') {
+            terminals.close(authenticated[0], id!);
+            json(response, 200, { ok: true }); return;
+          }
+          if (request.method === 'POST' && (action === 'input' || action === 'resize')) {
+            const body = jsonObject(await readJson(request));
+            if (action === 'input') terminals.input(authenticated[0], id!, body.text);
+            else terminals.resize(authenticated[0], id!, body.cols as number, body.rows as number);
+            json(response, 200, { ok: true }); return;
+          }
+        }
         if (url.pathname === '/api/projects' && request.method === 'GET') {
           if (url.search) throw Object.assign(new Error('此请求不接受查询参数。'), { statusCode: 400 });
           if (config.transport !== 'local') throw Object.assign(new Error('项目目录管理仅支持本机 Codex 连接；SSH 会话不会读取 Web 主机文件。'), { statusCode: 409 });
@@ -450,6 +481,7 @@ export function createApp(options: AppOptions): App {
         if (url.pathname === '/api/logout' && request.method === 'POST') {
           bridge.cancelQueuedMessagesByOwner(authenticated[0]);
           sessions.delete(authenticated[0]);
+          terminals.closeOwner(authenticated[0]);
           await attachmentStore.removeOwner(authenticated[0]);
           closeSessionStreams(authenticated[0]);
           response.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${config.cookieSecure ? '; Secure' : ''}`);
@@ -530,6 +562,17 @@ export function createApp(options: AppOptions): App {
           });
           response.end(image.bytes);
           return;
+        }
+        const sourcesRoute = /^\/api\/threads\/([^/]+)\/turns\/([^/]+)\/sources$/.exec(url.pathname);
+        if (sourcesRoute && request.method === 'GET') {
+          let threadId: string;
+          let turnId: string;
+          try { threadId = decodeURIComponent(sourcesRoute[1]!); turnId = decodeURIComponent(sourcesRoute[2]!); }
+          catch { throw Object.assign(new Error('会话或轮次 ID 无效。'), { statusCode: 400 }); }
+          if ([...url.searchParams.keys()].some((key) => key !== 'messageId')) throw Object.assign(new Error('只接受 messageId 参数。'), { statusCode: 400 });
+          const messageIds = url.searchParams.getAll('messageId');
+          if (messageIds.length !== 1 || !messageIds[0]) throw Object.assign(new Error('需要提供消息 ID。'), { statusCode: 400 });
+          json(response, 200, await bridge.getTurnSources(threadId, turnId, messageIds[0])); return;
         }
         const workspaceRoute = /^\/api\/threads\/([^/]+)\/(files|file|preview)$/.exec(url.pathname);
         if (workspaceRoute && request.method === 'GET') {
@@ -723,6 +766,7 @@ export function createApp(options: AppOptions): App {
   const heartbeat = setInterval(() => {
     prune();
     void attachmentStore.prune();
+    terminals.heartbeat();
     for (const subscriber of subscribers) {
       if (!sessions.has(subscriber.sessionId)) closeSubscriber(subscriber);
       else {
@@ -737,6 +781,7 @@ export function createApp(options: AppOptions): App {
     server, bridge,
     async close() {
       clearInterval(heartbeat);
+      terminals.closeAll();
       bridge.off('event', onBridgeEvent);
       bridge.off('queue-settled', onQueueSettled);
       for (const subscriber of [...subscribers]) closeSubscriber(subscriber);

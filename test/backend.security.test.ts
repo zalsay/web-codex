@@ -379,6 +379,11 @@ test('model catalog is paginated, filters hidden/duplicate/invalid entries, and 
   await bridge.sendMessage('t1', 'standard turn', undefined, [], { model: 'model-one', serviceTierForTurn: 'default' });
   assert.equal(child.received.filter((message) => message.method === 'turn/start').at(-1)?.params.serviceTierForTurn, 'default');
   await complete('catalog-turn-3');
+  await bridge.sendMessage('t1', 'switch to a model without effort options', undefined, [], { model: 'model-three' });
+  const switched = child.received.filter((message) => message.method === 'turn/start').at(-1);
+  assert.equal(switched?.params.model, 'model-three');
+  assert.equal(Object.hasOwn(switched?.params ?? {}, 'effort'), false, 'the previous model effort does not reach a model without effort options');
+  await complete('catalog-turn-4');
   await assert.rejects(bridge.createThread(undefined, 'full-access', { serviceTierForTurn: 'priority' }), (error: unknown) => (error as { statusCode?: number }).statusCode === 400);
   await assert.rejects(bridge.validateComposerSelection({ model: 'not-in-catalog' }), (error: unknown) => (error as { statusCode?: number }).statusCode === 400);
 });

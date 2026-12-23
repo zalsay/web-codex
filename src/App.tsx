@@ -38,6 +38,8 @@ import {
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { remarkCitations } from './remarkCitations';
+import CitationBadge from './CitationBadge';
 import { DEFAULT_PERMISSION_MODE, isPermissionMode, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_ATTACHMENT_BYTES, type Approval, type ChatMessage, type ConnectionStatus, type ModelOption, type PermissionMode, type QueuedMessage, type ServerEvent, type ServiceTierForTurn, type ThreadDetail, type ThreadList, type ThreadStatusList, type ThreadStatusSummary, type ThreadSummary, type UploadedAttachment, type WorkspaceDirectory, type WorkspaceFile } from '../shared/protocol';
 import { copyTextToClipboard } from './clipboard';
 import { isReconnectProgress, isTurnActivity } from '../shared/protocol';
@@ -133,6 +135,10 @@ function formatEffort(effort: string) {
   return Object.hasOwn(labels, effort) ? labels[effort] : effort;
 }
 
+function supportsFastMode(model?: ModelOption) {
+  return Boolean(model?.serviceTiers?.some((tier) => tier.id === 'priority'));
+}
+
 function defaultEffortForModel(option: ModelOption) {
   return option.supportedReasoningEfforts.some((item) => item.reasoningEffort === option.defaultReasoningEffort)
     ? option.defaultReasoningEffort
@@ -156,6 +162,173 @@ function usePopupDismissal(open: boolean, close: () => void, trigger: React.RefO
     document.addEventListener('keydown', onKeyDown);
     return () => { document.removeEventListener('pointerdown', onPointerDown); document.removeEventListener('keydown', onKeyDown); };
   }, [open, close, trigger, popup, restoreFocusOnOutside]);
+}
+
+type ModelPickerProps = {
+  open: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  title: string;
+  dialogLabel: string;
+  triggerLabel: string;
+  options: ModelOption[];
+  loading: boolean;
+  loadError: string;
+  reload: () => Promise<void>;
+  selectedModel?: ModelOption;
+  unavailableModel?: string;
+  effort: string;
+  serviceTier?: ServiceTierForTurn;
+  disabled: boolean;
+  onSelect: (option: ModelOption) => void;
+  follow?: { active: boolean; description: string; onSelect: () => void };
+  onServiceTierChange: (tier: ServiceTierForTurn) => void;
+  onEffortChange: (effort: string) => void;
+};
+
+function ModelPicker({
+  open, onToggle, onClose, title, dialogLabel, triggerLabel,
+  options, loading, loadError, reload, selectedModel, unavailableModel,
+  effort, serviceTier, disabled, onSelect, follow, onServiceTierChange, onEffortChange,
+}: ModelPickerProps) {
+  const [search, setSearch] = useState('');
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const effortSliderRef = useRef<HTMLInputElement>(null);
+  usePopupDismissal(open, onClose, triggerRef, popupRef, true);
+
+  useEffect(() => {
+    if (!open || window.matchMedia?.(TOUCH_KEYBOARD_QUERY).matches) return;
+    const focusTimeout = window.setTimeout(() => searchRef.current?.focus(), 0);
+    return () => window.clearTimeout(focusTimeout);
+  }, [open]);
+
+  function select(action: () => void) {
+    action();
+    setSearch('');
+    onClose();
+    triggerRef.current?.focus();
+  }
+
+  const query = search.trim().toLocaleLowerCase();
+  const filteredOptions = open ? options.filter((option) =>
+    `${option.displayName}\n${option.model}\n${option.description}`.toLocaleLowerCase().includes(query)) : [];
+  const catalogReady = !loadError && options.length > 0;
+  const fastModeAvailable = supportsFastMode(selectedModel);
+  const effectiveServiceTier = serviceTier === 'priority' && !fastModeAvailable ? undefined : serviceTier;
+  const effortOptions = selectedModel?.supportedReasoningEfforts || [];
+  const effortIndex = Math.max(0, effortOptions.findIndex((item) => item.reasoningEffort === effort));
+  const lastEffortIndex = Math.max(0, effortOptions.length - 1);
+
+  function selectEffort(index: number) {
+    const nextEffort = effortOptions[index]?.reasoningEffort;
+    if (nextEffort && nextEffort !== effort && !disabled) onEffortChange(nextEffort);
+  }
+
+  function onEffortKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    let index: number;
+    switch (event.key) {
+      case 'ArrowRight':
+      case 'ArrowUp':
+        index = Math.min(effortIndex + 1, lastEffortIndex);
+        break;
+      case 'ArrowLeft':
+      case 'ArrowDown':
+        index = Math.max(0, effortIndex - 1);
+        break;
+      case 'Home':
+        index = 0;
+        break;
+      case 'End':
+        index = lastEffortIndex;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    selectEffort(index);
+  }
+  const modelLabel = unavailableModel ? `不可用 · ${unavailableModel}`
+    : selectedModel?.displayName || (loading ? '读取模型…' : '默认模型');
+
+  return (
+    <div className="composer-popup-wrap model-popup-wrap">
+      <button ref={triggerRef} type="button" className="model-trigger" onClick={onToggle}
+        aria-expanded={open} aria-haspopup="dialog" aria-label={triggerLabel} title={follow ? triggerLabel : undefined} disabled={disabled}>
+        <span>{modelLabel}</span>
+        {effort && <span className="model-effort-label">{formatEffort(effort)}</span>}
+        {effectiveServiceTier === 'priority' && <span className="model-fast-badge">Fast</span>}
+        <CaretDown size={12} />
+      </button>
+      {open && <div ref={popupRef} className="composer-popup model-menu" role="dialog" aria-label={dialogLabel}>
+        <div className="model-menu-heading"><strong>{title}</strong><small>更改将在下一条消息生效</small></div>
+        <label className="model-search">
+          <MagnifyingGlass size={14} />
+          <input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索模型" aria-label="搜索模型" />
+        </label>
+        {loadError ? <div className="model-load-error" role="status"><span>{loadError}</span><button type="button" onClick={() => void reload()} disabled={loading}>{loading ? '正在重试…' : '重试'}</button></div>
+          : loading && !options.length ? <p className="model-empty">正在读取可用模型…</p>
+          : !options.length && <div className="model-empty"><span>模型目录暂不可用。发送时会使用 Codex 默认配置。</span><button type="button" onClick={() => void reload()} disabled={loading}>重新加载</button></div>}
+        {unavailableModel && (catalogReady || follow) && <div className="unknown-model-note">当前对话模型不可用：{unavailableModel}</div>}
+        {catalogReady && <section className="service-tier-selector" aria-label="服务速度">
+          <strong>服务速度</strong>
+          <div>
+            <button type="button" aria-pressed={effectiveServiceTier === 'default'}
+              onClick={() => onServiceTierChange('default')} disabled={disabled || !selectedModel}>Standard</button>
+            <button type="button" aria-pressed={effectiveServiceTier === 'priority'}
+              onClick={() => onServiceTierChange('priority')} disabled={disabled || !fastModeAvailable}>Fast</button>
+          </div>
+          <small>{serviceTier === 'priority' && !fastModeAvailable
+            ? 'Fast 对当前模型不可用；本条消息会继承会话速度。'
+            : !fastModeAvailable ? '当前模型未公布 Fast 选项；未指定时继承会话设置。'
+              : effectiveServiceTier === 'priority' ? 'Fast 将用于下一条新任务。'
+                : effectiveServiceTier === 'default' ? 'Standard 将用于下一条新任务。'
+                  : '未指定速度；继承此会话的设置。'}</small>
+        </section>}
+        {(catalogReady || follow) && <div className="model-options" role="listbox" aria-label="可用模型">
+          {follow && <button type="button" role="option" className="model-option" aria-selected={follow.active} aria-label="跟随主聊天"
+            onClick={() => select(follow.onSelect)} disabled={disabled}>
+            <span className="model-option-copy"><strong>跟随主聊天</strong><small>{follow.description}</small></span>
+            {follow.active && <Check size={15} />}
+          </button>}
+          {catalogReady && filteredOptions.map((option) => {
+            const selected = !follow?.active && selectedModel?.model === option.model;
+            return <button type="button" role="option" aria-selected={selected} className={`model-option ${selected ? 'is-selected' : ''}`}
+              key={option.id} onClick={() => select(() => onSelect(option))} disabled={disabled}>
+              <span className="model-option-copy"><strong>{option.displayName}</strong><small>{option.description}</small></span>
+              {option.isDefault && <span className="model-default-badge">默认</span>}
+              {selected && <Check size={15} />}
+            </button>;
+          })}
+          {catalogReady && filteredOptions.length === 0 && <p className="model-empty">没有匹配的模型。</p>}
+        </div>}
+        {selectedModel && <section className="effort-selector" aria-label="推理强度">
+          <div className="effort-slider-label">
+            <strong>{formatEffort(effort) || '默认'}</strong>
+            <button type="button" className="effort-reset" aria-label="重置推理强度" title="恢复默认推理强度"
+              onClick={() => {
+                const defaultEffort = defaultEffortForModel(selectedModel);
+                if (defaultEffort) onEffortChange(defaultEffort);
+                effortSliderRef.current?.focus({ preventScroll: true });
+              }} disabled={disabled || !effortOptions.length}>
+              <ArrowClockwise size={15} aria-hidden="true" />
+            </button>
+          </div>
+          {effortOptions.length > 0 ? <div className={`effort-slider-wrap ${lastEffortIndex === 0 ? 'is-single' : ''}`}>
+            <div className="effort-slider-track" style={{ '--effort-ratio': lastEffortIndex ? effortIndex / lastEffortIndex : 0 } as React.CSSProperties} aria-hidden="true" />
+            <div className="effort-slider-dots" aria-hidden="true">{effortOptions.map((item, index) =>
+              <span key={item.reasoningEffort} className={index <= effortIndex ? 'is-filled' : ''} />)}</div>
+            <input ref={effortSliderRef} className="effort-slider" type="range" min={0} max={lastEffortIndex} step={1} value={effortIndex}
+              aria-label="推理强度" aria-valuetext={formatEffort(effort)} disabled={disabled || lastEffortIndex === 0}
+              onPointerUp={(event) => event.currentTarget.focus({ preventScroll: true })}
+              onClick={(event) => event.currentTarget.focus({ preventScroll: true })}
+              onKeyDown={onEffortKeyDown} onChange={(event) => selectEffort(Number(event.currentTarget.value))} />
+          </div> : <p className="effort-unavailable">此模型不提供推理强度选项。</p>}
+        </section>}
+      </div>}
+    </div>
+  );
 }
 
 function formatAttachmentSize(size: number) {
@@ -514,7 +687,7 @@ function CopyButton({ value, label = '复制' }: { value: string; label?: string
   );
 }
 
-function MarkdownBody({ text, threadId, messageId, workspaceRoot, theme, streaming }: { text: string; threadId: string; messageId: string; workspaceRoot: string; theme: Theme; streaming: boolean }) {
+function MarkdownBody({ text, threadId, turnId, messageId, workspaceRoot, theme, streaming }: { text: string; threadId: string; turnId?: string; messageId: string; workspaceRoot: string; theme: Theme; streaming: boolean }) {
   const components = useMemo(() => ({
     pre({ children, ...props }: React.ComponentProps<'pre'>) {
       const child = React.Children.toArray(children)[0] as React.ReactElement<{ className?: string; children?: React.ReactNode }> | undefined;
@@ -534,6 +707,8 @@ function MarkdownBody({ text, threadId, messageId, workspaceRoot, theme, streami
       return <div className="table-scroll" role="region" aria-label="可横向滚动的表格" tabIndex={0}><table {...props}>{children}</table></div>;
     },
     a({ href, children, node, ...props }: React.ComponentProps<'a'> & { node?: { children?: unknown[] } }) {
+      const refs = (props as { 'data-citation-refs'?: unknown })['data-citation-refs'];
+      if (typeof refs === 'string') return <CitationBadge refs={refs} threadId={threadId} turnId={turnId} messageId={messageId} />;
       if (node && containsMarkdownImage(node)) return <>{children}</>;
       if (href && isRasterImageLink(href, workspaceRoot)) {
         return <OutputImage threadId={threadId} messageId={messageId} source={href} workspaceRoot={workspaceRoot} alt={markdownText(children)} />;
@@ -543,10 +718,10 @@ function MarkdownBody({ text, threadId, messageId, workspaceRoot, theme, streami
     img({ src, alt }: React.ComponentProps<'img'>) {
       return <OutputImage threadId={threadId} messageId={messageId} source={src || ''} workspaceRoot={workspaceRoot} alt={alt || ''} />;
     },
-  }), [threadId, messageId, workspaceRoot, theme, streaming]);
+  }), [threadId, turnId, messageId, workspaceRoot, theme, streaming]);
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={[remarkGfm, remarkCitations]}
       urlTransform={(url, key, node) => {
         if (node.tagName === 'img' && key === 'src') return url;
         if (node.tagName === 'a' && key === 'href' && isRasterImageLink(url, workspaceRoot)) return isOutputImageSource(url, workspaceRoot) ? url : null;
@@ -654,7 +829,7 @@ function MessageView({ message, threadId, workspaceRoot = '', theme }: { message
     <article className="assistant-message">
       <div className="markdown-body">
         {splitVisualizationMessage(message.text).map((part, index) => {
-          if ('text' in part) return <MarkdownBody key={index} text={part.text} threadId={threadId} messageId={message.id} workspaceRoot={workspaceRoot} theme={theme} streaming={message.status === 'running'} />;
+          if ('text' in part) return <MarkdownBody key={index} text={part.text} threadId={threadId} turnId={message.turnId} messageId={message.id} workspaceRoot={workspaceRoot} theme={theme} streaming={message.status === 'running'} />;
           if (message.status === 'running' || message.role !== 'assistant') return null;
           const { path, title } = part.visualization;
           const query = new URLSearchParams({ messageId: message.id, src: path });
@@ -1018,8 +1193,7 @@ export default function App() {
   const [modelOverrides, setModelOverrides] = useState<Record<string, ModelPreference>>({});
   const modelLoadInitialized = useRef(false);
   const modelConnectionWasReady = useRef<boolean | null>(null);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const [modelSearch, setModelSearch] = useState('');
+  const [modelPickerOpen, setModelPickerOpen] = useState<'main' | 'side' | null>(null);
   const [dictationActive, setDictationActive] = useState(false);
   const [dictationError, setDictationError] = useState('');
   const dictationRef = useRef<BrowserSpeechRecognition | null>(null);
@@ -1096,19 +1270,16 @@ export default function App() {
   const permissionPopupRef = useRef<HTMLDivElement>(null);
   const attachmentTriggerRef = useRef<HTMLButtonElement>(null);
   const attachmentPopupRef = useRef<HTMLDivElement>(null);
-  const modelTriggerRef = useRef<HTMLButtonElement>(null);
-  const modelPopupRef = useRef<HTMLDivElement>(null);
-  const modelSearchRef = useRef<HTMLInputElement>(null);
-  const effortSliderRef = useRef<HTMLInputElement>(null);
   const [search, setSearch] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [narrowLayout, setNarrowLayout] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [workspaceTab, setWorkspaceTab] = useState<PanelTab>('side');
-  const [branches, setBranches] = useState<Record<string, { id?: string; error?: string }>>({});
+  const [workspaceTab, setWorkspaceTab] = useState<PanelTab>('home');
+  const [branches, setBranches] = useState<Record<string, { id?: string; error?: string; modelPreference?: ModelPreference }>>({});
   const parentKey = selectedId || '__new__';
-  const sideId = branches[parentKey]?.id ?? null;
-  const sideError = branches[parentKey]?.error;
+  const branch = branches[parentKey];
+  const sideId = branch?.id ?? null;
+  const sideError = branch?.error;
   const setSideError = (error: string) => setBranches((current) => ({
     ...current, [parentKey]: { ...current[parentKey], error },
   }));
@@ -1164,7 +1335,7 @@ export default function App() {
     if (deleteConfirmationRef.current || authRef.current !== 'signed-in' || deletingThreadIdsRef.current.has(thread.id) || deletedThreadIdsRef.current.has(thread.id)) return;
     setPermissionMenuOpen(false);
     setAttachmentMenuOpen(false);
-    setModelMenuOpen(false);
+    setModelPickerOpen(null);
     setProjectMenuOpen(false);
     setQueueMenuId(null);
     const confirmation = { thread, generation: authGenerationRef.current, trigger };
@@ -1612,7 +1783,7 @@ export default function App() {
       setInterruptStates({});
       setDrafts({ __new__: '' });
       setBranches({});
-      setWorkspaceTab('side');
+      setWorkspaceTab('home');
       setThreadMap({});
       threadMapRef.current = {};
       threadVersions.current = {};
@@ -1734,14 +1905,6 @@ export default function App() {
     }
     modelConnectionWasReady.current = connected;
   }, [auth, status?.connected, loadModels]);
-
-  useEffect(() => {
-    if (!modelMenuOpen) return;
-    const usesTouchKeyboard = typeof window.matchMedia === 'function' && window.matchMedia(TOUCH_KEYBOARD_QUERY).matches;
-    if (usesTouchKeyboard) return;
-    const focusTimeout = window.setTimeout(() => modelSearchRef.current?.focus(), 0);
-    return () => window.clearTimeout(focusTimeout);
-  }, [modelMenuOpen]);
 
   const applyStatus = useCallback((nextStatus: ConnectionStatus, expectedVersion?: number) => {
     if (expectedVersion !== undefined && statusVersion.current !== expectedVersion) return false;
@@ -2286,16 +2449,29 @@ export default function App() {
     ?? (selectedId
       ? storedThreadTier === 'default' || storedThreadTier === 'priority' ? storedThreadTier : undefined
       : storedModelOption?.model === preferredModel?.model ? storedModelPreference?.serviceTierForTurn : undefined);
-  const fastModeAvailable = Boolean(preferredModel?.serviceTiers?.some((tier) => tier.id === 'priority'));
-  const serviceTierAvailable = Boolean(preferredModel);
+  const fastModeAvailable = supportsFastMode(preferredModel);
   const effectiveServiceTier = preferredServiceTier === 'priority' && !fastModeAvailable ? undefined : preferredServiceTier;
+  const sidePreference = branch?.modelPreference;
+  const sideModel = sidePreference ? modelOptions.find((option) => option.model === sidePreference.model) : preferredModel;
+  const sideEffort = sidePreference ? sidePreference.effort : preferredEffort;
+  const sideServiceTier = sidePreference ? sidePreference.serviceTierForTurn : preferredServiceTier;
+  const effectiveSideServiceTier = sideServiceTier === 'priority' && !supportsFastMode(sideModel) ? undefined : sideServiceTier;
+  const sideModelUnavailable = Boolean(sidePreference && !sideModel);
+  const unavailableMainModel = displayedUnknownModel ? typedSelectedThread?.model : undefined;
+  const sideModelLocked = !status?.connected || sideBusy || isThreadReadOnly(sideId) || Boolean(sideId && sideId === selectedId);
+  const modelCatalog = { options: modelOptions, loading: modelLoading, loadError: modelLoadError, reload: loadModels };
+  const inheritedModelLabel = `${preferredModel?.displayName || '默认模型'}（跟随主聊天）`;
   const selectedQueue = typedSelectedThread?.queuedMessages || [];
   const queueTurnId = typedSelectedThread?.activeTurnId || null;
-  const closeModelMenu = useCallback(() => {
-    setModelMenuOpen(false);
+  const closeModelMenu = useCallback(() => setModelPickerOpen(null), []);
+  const closeSideModelMenu = useCallback(() => {
+    setModelPickerOpen((current) => current === 'side' ? null : current);
   }, []);
+  useEffect(() => {
+    if (!workspaceOpen || workspaceTab !== 'side' || sideModelLocked) closeSideModelMenu();
+  }, [workspaceOpen, workspaceTab, sideModelLocked, closeSideModelMenu]);
   const closeOtherComposerMenusForProjects = useCallback(() => {
-    setModelMenuOpen(false);
+    setModelPickerOpen(null);
     setPermissionMenuOpen(false);
     setAttachmentMenuOpen(false);
   }, []);
@@ -2303,7 +2479,6 @@ export default function App() {
   const updateProjectCreatePending = useCallback((pending: boolean) => setProjectCreatePending(pending), []);
   usePopupDismissal(permissionMenuOpen, () => setPermissionMenuOpen(false), permissionTriggerRef, permissionPopupRef);
   usePopupDismissal(attachmentMenuOpen, () => setAttachmentMenuOpen(false), attachmentTriggerRef, attachmentPopupRef);
-  usePopupDismissal(modelMenuOpen, closeModelMenu, modelTriggerRef, modelPopupRef, true);
   useEffect(() => {
     const timers: number[] = [];
     for (const threadId of new Set([selectedId, sideId])) {
@@ -2332,7 +2507,6 @@ export default function App() {
       ? { ...item, status: 'failed', error: '该对话处于只读状态，附件尚未上传。' }
       : item));
   }, [selectedThread?.id, selectedThread?.readOnly, closeModelMenu]);
-  const filteredModels = modelOptions.filter((option) => `${option.displayName}\n${option.model}\n${option.description}`.toLocaleLowerCase().includes(modelSearch.trim().toLocaleLowerCase()));
   const filteredThreads = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
     if (!query) return historyThreads;
@@ -2574,7 +2748,7 @@ export default function App() {
     let threadId = side ? sideId : selectedId;
     const submittedText = (drafts[originatingDraftKey] || '').trim();
     const submittedAttachments = side ? [] : draftAttachmentsRef.current[originatingDraftKey] || [];
-    if (side ? sideBlocked : selectedReadOnly || selectedBusy || (!selectedId && projectCreatePending) || isTurnStateUnknown) return;
+    if (side ? sideBlocked || sideModelUnavailable : selectedReadOnly || selectedBusy || (!selectedId && projectCreatePending) || isTurnStateUnknown) return;
     if ((!submittedText && !submittedAttachments.length) || isThreadReadOnly(threadId) || sendLocksRef.current.has(originatingDraftKey) || !status?.connected) return;
     if (submittedAttachments.some((attachment) => attachment.status !== 'ready' || !attachment.uploaded?.id)) return;
     const reportError = side ? setSideError : setGlobalError;
@@ -2583,9 +2757,9 @@ export default function App() {
     const submittedAttachmentKeys = new Set(submittedAttachments.map((attachment) => attachment.key));
     const attachmentIds = submittedAttachments.map((attachment) => attachment.uploaded!.id);
     const queuedMode = permissionMode;
-    const queuedModel = preferredModel?.model;
-    const queuedEffort = preferredEffort || undefined;
-    const queuedServiceTier = side ? undefined : effectiveServiceTier;
+    const queuedModel = (side ? sideModel : preferredModel)?.model;
+    const queuedEffort = (side ? sideEffort : preferredEffort) || undefined;
+    const queuedServiceTier = side ? effectiveSideServiceTier : effectiveServiceTier;
     const enqueue = !side && isTurnActive && Boolean(selectedId);
     const authGeneration = authGenerationRef.current;
     const optimisticId = `pending-${Date.now()}-${++nextPendingSubmissionId}`;
@@ -2653,7 +2827,7 @@ export default function App() {
         sendLocksRef.current.add(created.id);
         updateThread(created, 'response', 0);
         movePendingSubmission(optimisticId, created.id, created);
-        if (side) setBranches((current) => ({ ...current, [parentKey]: { id: created.id } }));
+        if (side) setBranches((current) => ({ ...current, [parentKey]: { ...current[parentKey], id: created.id } }));
         else if (selectionEpoch.current === submitEpoch && selectedIdRef.current === null) {
           setSelectedId(created.id);
           selectedIdRef.current = created.id;
@@ -2732,9 +2906,12 @@ export default function App() {
     const preference = { model: option.model, effort, ...(effectiveServiceTier ? { serviceTierForTurn: effectiveServiceTier } : {}) };
     setModelOverrides((current) => ({ ...current, [selectedDraftKey]: preference }));
     safelySetStoredValue(MODEL_PREFERENCE_STORAGE_KEY, JSON.stringify(preference));
-    closeModelMenu();
-    setModelSearch('');
-    modelTriggerRef.current?.focus();
+  }
+
+  function chooseSideModel(model?: ModelOption, effort = model ? defaultEffortForModel(model) : '', serviceTierForTurn = effectiveSideServiceTier) {
+    if (sideModelLocked) return;
+    const modelPreference = model && { model: model.model, effort, serviceTierForTurn };
+    setBranches((current) => ({ ...current, [parentKey]: { ...current[parentKey], modelPreference } }));
   }
 
   function chooseEffort(option: ModelOption, effort: string) {
@@ -2751,22 +2928,6 @@ export default function App() {
     setModelOverrides((current) => ({ ...current, [selectedDraftKey]: preference }));
     if (selectedId) safelySetStoredValue(`mac-chat-service-tier:${selectedId}`, serviceTierForTurn);
     else safelySetStoredValue(MODEL_PREFERENCE_STORAGE_KEY, JSON.stringify(preference));
-  }
-
-  function onEffortSliderKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
-    const options = preferredModel?.supportedReasoningEfforts || [];
-    if (!preferredModel || options.length === 0 || selectedReadOnly || selectedBusy || isThreadReadOnly()) return;
-    const selectedIndex = Math.max(options.findIndex((item) => item.reasoningEffort === preferredEffort), 0);
-    let nextIndex: number | null = null;
-    if (event.key === 'ArrowRight' || event.key === 'ArrowUp') nextIndex = Math.min(selectedIndex + 1, options.length - 1);
-    else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') nextIndex = Math.max(selectedIndex - 1, 0);
-    else if (event.key === 'Home') nextIndex = 0;
-    else if (event.key === 'End') nextIndex = options.length - 1;
-    if (nextIndex === null) return;
-    event.preventDefault();
-    if (nextIndex === selectedIndex) return;
-    const effort = options[nextIndex]?.reasoningEffort;
-    if (effort) chooseEffort(preferredModel, effort);
   }
 
   function toggleDictation() {
@@ -3118,7 +3279,7 @@ export default function App() {
     statusVersion.current = 0;
     setDrafts({ __new__: '' });
     setBranches({});
-    setWorkspaceTab('side');
+    setWorkspaceTab('home');
     setDefaultCwd('');
     setSearch('');
     setGlobalError('');
@@ -3483,49 +3644,26 @@ export default function App() {
               <div className="composer-popup-wrap"><button ref={permissionTriggerRef} type="button" className={`permission-trigger ${permissionMode === 'full-access' ? 'is-full' : ''}`} aria-label="选择授权模式" aria-describedby="permission-mode-description" title={permissionMode === 'full-access' ? '完全访问' : '按需授权'} onClick={() => { setProjectMenuOpen(false); setPermissionMenuOpen((value) => !value); }} disabled={permissionModeLocked} aria-expanded={permissionMenuOpen}><ShieldCheck size={16} weight="fill" /><span>{permissionMode === 'full-access' ? '完全访问' : '按需授权'}</span></button>{permissionMenuOpen && <div ref={permissionPopupRef} className="composer-popup permission-menu" role="menu"><button type="button" role="menuitemradio" aria-checked={permissionMode === 'full-access'} onClick={() => { choosePermissionMode('full-access'); setPermissionMenuOpen(false); }}><ShieldCheck size={16} /><span><strong>完全访问</strong><small>允许 Codex 执行命令、修改文件并联网；意外审批仍会停下来等待你确认。</small></span>{permissionMode === 'full-access' && <Check size={15} />}</button><button type="button" role="menuitemradio" aria-checked={permissionMode === 'on-request'} onClick={() => { choosePermissionMode('on-request'); setPermissionMenuOpen(false); }}><ShieldCheck size={16} /><span><strong>按需授权</strong><small>需要时逐项请求命令和文件操作。</small></span>{permissionMode === 'on-request' && <Check size={15} />}</button></div>}</div>
             </div>
               <div className="composer-trailing">
-              <div className="composer-popup-wrap model-popup-wrap"><button ref={modelTriggerRef} type="button" className="model-trigger" onClick={() => { setProjectMenuOpen(false); setModelMenuOpen((value) => !value); }} aria-expanded={modelMenuOpen} aria-haspopup="dialog" aria-label={`模型与推理强度：${displayedUnknownModel ? `不可用模型 ${typedSelectedThread?.model}` : preferredModel?.displayName || '默认模型'}，${preferredEffort ? formatEffort(preferredEffort) : '默认强度'}，${effectiveServiceTier === 'priority' ? 'Fast' : effectiveServiceTier === 'default' ? 'Standard' : '继承服务速度'}`} disabled={selectedReadOnly || selectedBusy}><span>{displayedUnknownModel ? `不可用 · ${typedSelectedThread?.model}` : preferredModel?.displayName || (modelLoading ? '读取模型…' : '默认模型')}</span>{preferredEffort && <span className="model-effort-label">{formatEffort(preferredEffort)}</span>}{effectiveServiceTier === 'priority' && <span className="model-fast-badge">Fast</span>}<CaretDown size={12} /></button>{modelMenuOpen && <div ref={modelPopupRef} className="composer-popup model-menu" role="dialog" aria-label="选择模型与推理强度">
-                  <div className="model-menu-heading"><strong>模型与推理强度</strong><small>更改将在下一条消息生效</small></div>
-                  <label className="model-search"><MagnifyingGlass size={14} /><input ref={modelSearchRef} value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} placeholder="搜索模型" aria-label="搜索模型" /></label>
-                  {modelLoadError ? <div className="model-load-error" role="status"><span>{modelLoadError}</span><button type="button" onClick={() => void loadModels()} disabled={modelLoading}>{modelLoading ? '正在重试…' : '重试'}</button></div> : modelLoading && modelOptions.length === 0 ? <p className="model-empty">正在读取可用模型…</p> : modelOptions.length === 0 ? <div className="model-empty"><span>模型目录暂不可用。发送时会使用 Codex 默认配置。</span><button type="button" onClick={() => void loadModels()} disabled={modelLoading}>重新加载</button></div> : <>
-                    {displayedUnknownModel && <div className="unknown-model-note">当前对话模型不可用：{typedSelectedThread?.model}</div>}
-                    <section className="service-tier-selector" aria-label="服务速度">
-                      <strong>服务速度</strong>
-                      <div>
-                        <button type="button" aria-pressed={effectiveServiceTier === 'default'} onClick={() => chooseServiceTier('default')} disabled={selectedReadOnly || selectedBusy || !serviceTierAvailable}>Standard</button>
-                        <button type="button" aria-pressed={effectiveServiceTier === 'priority'} onClick={() => chooseServiceTier('priority')} disabled={selectedReadOnly || selectedBusy || !fastModeAvailable}>Fast</button>
-                      </div>
-                      <small>{preferredServiceTier === 'priority' && !fastModeAvailable
-                        ? 'Fast 对当前模型不可用；本条消息会继承会话速度。'
-                        : !fastModeAvailable
-                          ? '当前模型未公布 Fast 选项；未指定时继承会话设置。'
-                        : effectiveServiceTier === 'priority' ? 'Fast 将用于下一条新任务。'
-                          : effectiveServiceTier === 'default' ? 'Standard 将用于下一条新任务。'
-                            : '未指定速度；继承此会话的设置。'}</small>
-                    </section>
-                    <div className="model-options" role="listbox" aria-label="可用模型">{filteredModels.map((option) => {
-                      const selected = preferredModel?.model === option.model;
-                      return <button type="button" role="option" aria-selected={selected} className={`model-option ${selected ? 'is-selected' : ''}`} key={option.id} onClick={() => chooseModel(option, defaultEffortForModel(option))} disabled={selectedReadOnly}>
-                        <span className="model-option-copy"><strong>{option.displayName}</strong><small>{option.description}</small></span>{option.isDefault && <span className="model-default-badge">默认</span>}{selected && <Check size={15} />}
-                      </button>;
-                    })}{filteredModels.length === 0 && <p className="model-empty">没有匹配的模型。</p>}</div>
-                  </>}
-                  {preferredModel && <section className="effort-selector" aria-label="推理强度">
-                    <div className="effort-slider-label"><strong id="reasoning-effort-title">{formatEffort(preferredEffort) || '默认'}</strong><button type="button" className="effort-reset" aria-label="重置推理强度" title="恢复默认推理强度" onClick={() => {
-                      const defaultEffort = defaultEffortForModel(preferredModel);
-                      if (defaultEffort) chooseEffort(preferredModel, defaultEffort);
-                      effortSliderRef.current?.focus({ preventScroll: true });
-                    }} disabled={selectedReadOnly || selectedBusy || preferredModel.supportedReasoningEfforts.length === 0}><ArrowClockwise size={15} aria-hidden="true" /></button></div>
-                    {modelEffortOptions.length > 0 ? <div className={`effort-slider-wrap ${modelEffortOptions.length === 1 ? 'is-single' : ''}`}>
-                      <div className="effort-slider-track" style={{ '--effort-ratio': modelEffortOptions.length < 2 ? 0 : Math.max(0, modelEffortOptions.findIndex((item) => item.reasoningEffort === preferredEffort)) / (modelEffortOptions.length - 1) } as React.CSSProperties} aria-hidden="true" />
-                      <div className="effort-slider-dots" aria-hidden="true">{modelEffortOptions.map((effort, index) => <span key={effort.reasoningEffort} className={index <= Math.max(0, modelEffortOptions.findIndex((item) => item.reasoningEffort === preferredEffort)) ? 'is-filled' : ''} />)}</div>
-                      <input ref={effortSliderRef} className="effort-slider" type="range" min={0} max={Math.max(0, modelEffortOptions.length - 1)} step={1} value={Math.max(0, modelEffortOptions.findIndex((item) => item.reasoningEffort === preferredEffort))} aria-label="推理强度" aria-valuetext={formatEffort(preferredEffort)} disabled={selectedReadOnly || selectedBusy || modelEffortOptions.length === 1} onPointerUp={(event) => event.currentTarget.focus({ preventScroll: true })} onClick={(event) => event.currentTarget.focus({ preventScroll: true })} onKeyDown={onEffortSliderKeyDown} onChange={(event) => {
-                        const index = Number(event.currentTarget.value);
-                        const effort = Number.isInteger(index) ? modelEffortOptions[index]?.reasoningEffort : undefined;
-                        if (effort) chooseEffort(preferredModel, effort);
-                      }} />
-                    </div> : <p className="effort-unavailable">此模型不提供推理强度选项。</p>}
-                  </section>}
-                </div>}</div>
+                <ModelPicker
+                  open={modelPickerOpen === 'main'}
+                  onToggle={() => {
+                    setProjectMenuOpen(false);
+                    setModelPickerOpen((current) => current === 'main' ? null : 'main');
+                  }}
+                  onClose={closeModelMenu}
+                  title="模型与推理强度"
+                  dialogLabel="选择模型与推理强度"
+                  triggerLabel={`模型与推理强度：${unavailableMainModel ? `不可用模型 ${unavailableMainModel}` : preferredModel?.displayName || '默认模型'}，${preferredEffort ? formatEffort(preferredEffort) : '默认强度'}，${effectiveServiceTier === 'priority' ? 'Fast' : effectiveServiceTier === 'default' ? 'Standard' : '继承服务速度'}`}
+                  {...modelCatalog}
+                  selectedModel={preferredModel}
+                  unavailableModel={unavailableMainModel}
+                  effort={preferredEffort}
+                  disabled={selectedReadOnly || selectedBusy}
+                  onSelect={(option) => chooseModel(option, defaultEffortForModel(option))}
+                  serviceTier={preferredServiceTier}
+                  onServiceTierChange={chooseServiceTier}
+                  onEffortChange={(effort) => { if (preferredModel) chooseEffort(preferredModel, effort); }}
+                />
                 <button type="button" className="dictation-button" aria-label={speechSupported && speechSecure ? (dictationActive ? '停止语音输入' : '开始语音输入') : '语音输入不可用'} title={!speechSupported ? '此浏览器不支持语音输入' : !speechSecure ? '语音输入需要安全连接' : dictationError || '语音输入'} disabled={!speechSupported || !speechSecure || selectedReadOnly || selectedBusy || !status?.connected} onClick={toggleDictation}>{dictationActive ? <CircleNotch size={16} className="spin" /> : <Microphone size={16} />}</button>
               </div>
               <div className="composer-actions">
@@ -3542,7 +3680,7 @@ export default function App() {
         setTab={setWorkspaceTab}
         sideChat={<>
           <SideHistory key={sideKey} thread={sideThread} theme={theme}>
-            {!sideId && !sideBusy && <p className="workspace-empty-state">{selectedId ? '发送第一条消息时，将继承主对话当前的上下文。之后两边独立继续。' : '还没有主对话。发送消息将创建独立聊天。'}</p>}
+            {!sideId && !sideBusy && <p className="workspace-empty-state">{selectedId ? '侧边聊天只执行在此发送的任务。主对话已完成的历史可作为参考。' : '还没有主对话。发送消息将创建独立聊天。'}</p>}
             {pendingSubmissions[sideKey]?.filter((item) => !item.confirmed).map((item) => <PendingMessageView key={item.id} message={item} />)}
             {sideThread?.approvals.map((approval) => <ApprovalCard key={approval.id} approval={approval} busy={!!sideThread.readOnly || !!approvalBusy[approval.id] || !status?.connected} onDecision={(id, decision) => void decideApproval(id, decision, sideId)} />)}
             {sideThread?.activeTurnId && <div className="assistant-working" role="status"><span className="working-orbit" />{sideInterrupt?.message || sideThread.retryMessage || (sideInterrupt ? '正在停止…' : '正在回复…')}</div>}
@@ -3561,14 +3699,37 @@ export default function App() {
                 }
               }} />
             <div className="side-composer-footer">
-              <small>{permissionMode === 'full-access' ? '完全访问' : '按需授权'}{preferredEffort && <span> · {formatEffort(preferredEffort)}</span>}</small>
+              <small className="side-composer-permission">{permissionMode === 'full-access' ? '完全访问' : '按需授权'}</small>
               <div className="side-composer-actions">
+                <ModelPicker
+                  key={parentKey}
+                  open={modelPickerOpen === 'side'}
+                  onToggle={() => setModelPickerOpen((current) => current === 'side' ? null : 'side')}
+                  onClose={closeSideModelMenu}
+                  title="模型与推理强度"
+                  dialogLabel="选择侧边聊天模型"
+                  triggerLabel={`侧边聊天模型：${sidePreference ? sideModel?.displayName ?? sidePreference.model : inheritedModelLabel}`}
+                  {...modelCatalog}
+                  selectedModel={sideModel}
+                  unavailableModel={sideModelUnavailable ? sidePreference?.model : undefined}
+                  effort={sideEffort}
+                  disabled={sideModelLocked}
+                  serviceTier={sideServiceTier}
+                  onSelect={chooseSideModel}
+                  onEffortChange={(effort) => { if (sideModel) chooseSideModel(sideModel, effort); }}
+                  onServiceTierChange={(tier) => { if (sideModel) chooseSideModel(sideModel, sideEffort, tier); }}
+                  follow={{
+                    active: !sidePreference,
+                    description: preferredModel?.displayName || '默认模型',
+                    onSelect: () => chooseSideModel(),
+                  }}
+                />
                 {sideId && <>
                   <button type="button" className="icon-button" aria-label="新建侧边聊天" title="新建侧边聊天" disabled={sideBusy} onClick={() => setBranches((current) => ({ ...current, [parentKey]: {} }))}><Plus size={18} /></button>
                   <button type="button" className="icon-button" aria-label="在主窗口继续" title="在主窗口继续" onClick={() => continueInMain(sideId)}><ArrowUpRight size={18} /></button>
                 </>}
                 {sideThread?.activeTurnId ? <button type="button" className="send-button stop-button" aria-label="停止侧边任务" disabled={!status?.connected || sideThread.readOnly || sideInterrupt?.status === 'sending'} onClick={() => void interruptTurn(sideInterrupt?.status === 'waiting', sideId)}><Stop size={16} weight="fill" /></button>
-                  : <button type="submit" className="send-button" aria-label="发送侧边消息" disabled={sideBlocked || !sideDraft.trim()}><ArrowUp size={18} weight="bold" /></button>}
+                  : <button type="submit" className="send-button" aria-label="发送侧边消息" disabled={sideBlocked || sideModelUnavailable || !sideDraft.trim()}><ArrowUp size={18} weight="bold" /></button>}
               </div>
             </div>
           </form>
@@ -3576,6 +3737,7 @@ export default function App() {
         selectedId={selectedId}
         selectedThread={selectedThread}
         status={status}
+        theme={theme}
         overlay={workspaceModalOpen}
         panelRef={workspacePanelRef}
         onClose={closeWorkspace}

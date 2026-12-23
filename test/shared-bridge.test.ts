@@ -144,12 +144,18 @@ test('saved turns expose one activity count without command output or file chang
   }
 });
 
-test('fork hydrates native context without taking over or completing the source turn', async (t) => {
-  const child = new FakeSharedChild(({ method, id }) => {
+test('side fork keeps completed context and excludes the running and interrupted source tail', async (t) => {
+  const child = new FakeSharedChild(({ method, id, params }) => {
     if (id === undefined) return;
     const thread = { id: 'branch', cwd: '/tmp', forkedFromId: 'source', status: { type: 'idle' } };
     if (method === 'thread/fork' || method === 'thread/resume') child.send({ id, result: { thread } });
-    else if (method === 'thread/turns/list') child.send({ id, result: { data: [{ id: 'shared-id', status: 'interrupted' }] } });
+    else if (method === 'thread/turns/list') {
+      const completed = { id: 'last-completed', status: 'completed' };
+      const result = params.threadId === 'source' && !params.cursor
+        ? { data: [{ id: 'shared-id', status: 'inProgress' }, { id: 'interrupted-turn', status: 'interrupted' }], nextCursor: 'older' }
+        : { data: [completed] };
+      child.send({ id, result });
+    }
     else if (method === 'thread/items/list') child.send({ id, result: { data: [{ item: { id: 'context', type: 'agentMessage', text: 'parent context' } }] } });
     else if (method === 'turn/start') child.send({ id, result: { turn: { id: 'branch-turn' } } });
     else child.send({ id, result: {} });
@@ -181,15 +187,44 @@ test('fork hydrates native context without taking over or completing the source 
   assert.equal(fork.permissionMode, 'full-access');
   assert.equal(child.received.find((m) => m.method === 'thread/fork')?.params.sandbox, 'danger-full-access');
   assert.equal(child.received.find((m) => m.method === 'thread/fork')?.params.threadId, 'source');
+  assert.equal(child.received.find((m) => m.method === 'thread/fork')?.params.lastTurnId, 'last-completed');
+  const boundary = child.received.find((m) => m.method === 'thread/inject_items');
+  assert.equal(boundary?.params.threadId, 'branch');
+  assert.equal(boundary?.params.items[0]?.role, 'developer');
+  assert.match(boundary?.params.items[0]?.content[0]?.text || '', /historical reference/);
   assert.equal(child.received.some((m) => m.method === 'thread/start' || m.method === 'thread/resume'), false);
   await bridge.sendMessage(fork.id, 'follow up', 'on-request');
   assert.equal(child.received.find((m) => m.method === 'turn/start')?.params.approvalPolicy, 'on-request');
   assert.equal(child.received.find((m) => m.method === 'turn/start')?.params.threadId, 'branch');
+  assert.deepEqual(child.received.find((m) => m.method === 'turn/start')?.params.input, [
+    { type: 'text', text: 'follow up', text_elements: [] },
+  ]);
   child.notify('item/agentMessage/delta', { threadId: 'source', turnId: 'shared-id', itemId: 'continued', delta: 'still running' });
   const source = bridge.snapshotEvents().find((e) => e.type === 'thread' && e.threadId === 'source');
   assert.ok(source?.type === 'thread');
   assert.equal(source.thread.messages.at(-1)?.text, 'still running');
   assert.equal(source.thread.activeTurnId, 'shared-id');
+});
+
+test('a source without completed turns creates a clean side chat in the same workspace', async (t) => {
+  const child = new FakeSharedChild(({ method, id }) => {
+    if (id === undefined) return;
+    let result: unknown = {};
+    if (method === 'thread/turns/list') result = { data: [{ id: 'first-turn', status: 'inProgress' }] };
+    if (method === 'thread/read') result = { thread: { id: 'source', cwd: '/project' } };
+    if (method === 'thread/start') result = { thread: { id: 'branch', cwd: '/project' } };
+    child.send({ id, result });
+  });
+  const bridge = createBridge([child]);
+  t.after(() => bridge.disconnect());
+  await bridge.connect();
+  const side = await bridge.forkThread('source', 'full-access');
+  assert.equal(side.id, 'branch');
+  assert.equal(side.sideChat, true);
+  assert.equal(side.cwd, '/project');
+  assert.deepEqual(side.messages, []);
+  assert.equal(child.received.find((m) => m.method === 'thread/start')?.params.threadSource, 'mac_chat_side');
+  assert.equal(child.received.some((m) => m.method === 'thread/fork' || m.method === 'turn/start'), false);
 });
 
 test('history distinguishes Mac Chat side threads from regular threads and other clients’ forks', async (t) => {
@@ -1116,4 +1151,50 @@ test('shared reconnect resumes cached active subscriptions and ignores old-epoch
   const thread = bridge.snapshotEvents().find((event) => event.type === 'thread' && event.threadId === 'thread-1');
   assert.ok(thread?.type === 'thread');
   assert.equal(thread.thread.activeTurnId, 'new-turn');
+});
+
+test('citation sources expose only visited web URLs for an authenticated matching assistant message', async (t) => {
+  const child = new FakeSharedChild(({ method, id, params }) => {
+    if (id === undefined) return;
+    let result: unknown = {};
+    if (method === 'thread/read' || method === 'thread/resume') result = { thread: { id: 'source-thread', cwd: '/tmp', status: { type: 'idle' } } };
+    else if (method === 'thread/turns/list') result = { data: [{ id: 'source-turn', status: 'completed' }] };
+    else if (method === 'thread/items/list') {
+      if (params.cursor === null) {
+        result = { data: [
+          { item: { id: 'reply', type: 'agentMessage', text: 'Evidence citeturn602221view0' } },
+          { item: { id: 'visited', type: 'webSearch', action: { type: 'openPage', url: 'https://example.org/document' } } },
+          { item: { id: 'bad-url', type: 'webSearch', action: { type: 'openPage', url: 'javascript:alert(1)' } } },
+        ], nextCursor: 'older' };
+      } else {
+        result = { data: [
+          { item: { id: 'again', type: 'webSearch', action: { type: 'findInPage', url: 'https://example.org/document' } } },
+          { item: { id: 'other', type: 'webSearch', action: { type: 'openPage', url: 'https://example.net/source' } } },
+          { item: { id: 'credentials', type: 'webSearch', action: { type: 'openPage', url: 'https://user:secret@example.net/' } } },
+          { item: { id: 'unrelated', type: 'commandExecution', command: 'secret output' } },
+        ], nextCursor: null };
+      }
+    }
+    child.send({ id, result });
+  });
+  const bridge = createBridge([child]);
+  const app = createApp({ config: config(), bridge });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => app.close());
+  const address = app.server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = `http://127.0.0.1:${address.port}`;
+  const login = await fetch(base + '/api/login', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: TOKEN }),
+  });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+  await bridge.connect();
+  await bridge.getThread('source-thread');
+  const url = base + '/api/threads/source-thread/turns/source-turn/sources?messageId=reply';
+  assert.equal((await fetch(url)).status, 401);
+  const result = await fetch(url, { headers: { cookie } });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { urls: ['https://example.org/document', 'https://example.net/source'], truncated: false });
+  assert.equal((await fetch(url.replace('messageId=reply', 'messageId=unrelated'), { headers: { cookie } })).status, 404);
+  assert.equal((await fetch(url.replace('source-turn', 'other-turn'), { headers: { cookie } })).status, 404);
 });

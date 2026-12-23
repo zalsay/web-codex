@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { readFile } from 'node:fs/promises';
 import { StrictMode } from 'react';
-import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_ATTACHMENT_BYTES, type Approval, type ConnectionStatus, type QueuedMessage, type ThreadDetail, type ThreadSummary } from '../shared/protocol';
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_MESSAGE_ATTACHMENT_BYTES, type Approval, type ConnectionStatus, type ModelOption, type QueuedMessage, type ThreadDetail, type ThreadSummary } from '../shared/protocol';
 
 const dom = new JSDOM('<!doctype html><html><head><meta name="theme-color" content="#ffffff" /></head><body></body></html>', { url: 'http://localhost/', runScripts: 'outside-only' });
 for (const [name, value] of Object.entries({
@@ -3191,6 +3191,8 @@ test('side chat sends and follows up independently while the main turn runs', as
   const input = () => screen.getByLabelText('侧边聊天消息输入') as HTMLTextAreaElement;
   const sidePanel = screen.getByRole('tabpanel', { name: '侧边聊天' });
   assert.equal(sidePanel.firstElementChild, within(sidePanel).getByRole('log', { name: '侧边聊天消息' }));
+  const modelPicker = within(sidePanel).getByRole('button', { name: '侧边聊天模型：Main（跟随主聊天）' });
+  assert.ok(modelPicker.classList.contains('model-trigger'));
   assert.equal(requests.filter((r) => r.method === 'POST').length, 0);
   fireEvent.change(input(), { target: { value: '侧边问题' } });
   fireEvent.click(screen.getByRole('button', { name: '发送侧边消息' }));
@@ -3241,6 +3243,105 @@ test('side chat sends and follows up independently while the main turn runs', as
   assert.equal(document.querySelector('.history-heading')?.textContent, '最近1');
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: '侧边' } });
   assert.ok(screen.getByText('没有找到匹配的对话。'));
+});
+
+test('side chat can pin a model independently and follow the latest main selection again', async () => {
+  const option = (model: string, displayName: string, effort: string): ModelOption => ({
+    id: model, model, displayName, description: '', isDefault: model === 'main-model',
+    defaultReasoningEffort: effort, supportedReasoningEfforts: [{ reasoningEffort: effort, description: '' }],
+  });
+  modelsPayload = { models: [
+    option('main-model', '主模型', 'high'),
+    option('new-main-model', '新主模型', 'medium'),
+    {
+      ...option('side-model', '侧边模型', 'low'),
+      serviceTiers: [{ id: 'priority', name: 'Fast', description: '' }],
+      supportedReasoningEfforts: [{ reasoningEffort: 'low', description: '' }, { reasoningEffort: 'high', description: '' }],
+    },
+  ] };
+  await openDirectConversation();
+  fireEvent.click(screen.getByRole('button', { name: '打开侧面板' }));
+  const picker = () => screen.getByRole('button', { name: /^侧边聊天模型：/ });
+  const openPicker = () => {
+    fireEvent.click(picker());
+    return screen.getByRole('dialog', { name: '选择侧边聊天模型' });
+  };
+  const send = (text: string) => {
+    fireEvent.change(screen.getByLabelText('侧边聊天消息输入'), { target: { value: text } });
+    fireEvent.click(screen.getByRole('button', { name: '发送侧边消息' }));
+  };
+  const sent = () => requests.filter((request) => request.url === '/api/threads/new-thread/messages');
+  await screen.findByRole('button', { name: '侧边聊天模型：主模型（跟随主聊天）' });
+  let sideMenu = openPicker();
+  assert.ok(sideMenu.classList.contains('model-menu'));
+  assert.equal(within(sideMenu).getByRole('option', { name: '跟随主聊天' }).getAttribute('aria-selected'), 'true');
+  const search = within(sideMenu).getByRole('textbox', { name: '搜索模型' });
+  await waitFor(() => assert.ok(document.activeElement === search, 'the model search receives focus'));
+  fireEvent.change(search, { target: { value: 'side-model' } });
+  assert.equal(within(sideMenu).queryByRole('option', { name: '新主模型' }), null);
+  fireEvent.keyDown(search, { key: 'Escape' });
+  assert.equal(screen.queryByRole('dialog', { name: '选择侧边聊天模型' }), null);
+  assert.ok(document.activeElement === picker(), 'Escape restores focus to the side picker');
+  sideMenu = openPicker();
+  fireEvent.click(within(sideMenu).getByRole('option', { name: '侧边模型' }));
+  assert.equal(screen.queryByRole('dialog', { name: '选择侧边聊天模型' }), null);
+  assert.equal(dom.window.localStorage.getItem('mac-chat-model-preference'), null);
+  sideMenu = openPicker();
+  fireEvent.keyDown(within(sideMenu).getByRole('slider', { name: '推理强度' }), { key: 'End' });
+  fireEvent.click(within(sideMenu).getByRole('button', { name: 'Fast' }));
+  fireEvent.pointerDown(screen.getByLabelText('侧边聊天消息输入'));
+  assert.equal(screen.queryByRole('dialog', { name: '选择侧边聊天模型' }), null);
+  assert.equal(dom.window.localStorage.getItem('mac-chat-model-preference'), null);
+  send('用侧边模型回答');
+  await waitFor(() => assert.equal(sent().length, 1));
+  assert.equal(sent()[0]?.body?.model, 'side-model');
+  assert.equal(sent()[0]?.body?.effort, 'high');
+  assert.equal(sent()[0]?.body?.serviceTierForTurn, 'priority');
+  const side = detail('new-thread', [{ id: 'side-prompt', role: 'user', text: '用侧边模型回答' }]);
+  await act(async () => FakeEventSource.latest!.emit({ type: 'thread', thread: { ...side, activeTurnId: 'side-turn' } }));
+  await act(async () => FakeEventSource.latest!.emit({ type: 'thread', thread: side }));
+
+  const mainModel = screen.getByRole('button', { name: /模型与推理强度：/ });
+  assert.match(mainModel.getAttribute('aria-label') || '', /主模型/);
+  fireEvent.click(mainModel);
+  const menu = screen.getByRole('dialog', { name: '选择模型与推理强度' });
+  fireEvent.click(within(menu).getByRole('option', { name: '新主模型' }));
+  fireEvent.click(within(screen.getByRole('complementary', { name: '侧面板' })).getByRole('button', { name: '关闭侧面板' }));
+  fireEvent.click(screen.getByRole('button', { name: '打开侧面板' }));
+  assert.equal(picker().getAttribute('aria-label'), '侧边聊天模型：侧边模型');
+  sideMenu = openPicker();
+  assert.equal(within(sideMenu).getByRole('option', { name: '侧边模型' }).getAttribute('aria-selected'), 'true');
+  fireEvent.click(within(sideMenu).getByRole('option', { name: '跟随主聊天' }));
+  assert.equal(picker().getAttribute('aria-label'), '侧边聊天模型：新主模型（跟随主聊天）');
+  send('跟随新的主模型');
+  await waitFor(() => assert.equal(sent().length, 2));
+  assert.equal(sent()[1]?.body?.model, 'new-main-model');
+  assert.equal(sent()[1]?.body?.effort, 'medium');
+  assert.equal(sent()[1]?.body?.serviceTierForTurn, undefined);
+});
+
+test('a standalone side chat carries its chosen model into thread creation and the first turn', async () => {
+  modelsPayload = { models: [
+    { id: 'main-id', model: 'main-model', displayName: '默认主模型', description: '', isDefault: true,
+      defaultReasoningEffort: '', supportedReasoningEfforts: [] },
+    { id: 'side-id', model: 'side-model', displayName: '侧边模型', description: '', isDefault: false,
+      defaultReasoningEffort: '', supportedReasoningEfforts: [] },
+  ] };
+  render(<App />);
+  await screen.findByRole('heading', { name: /今天想在 Mac 上/ });
+  fireEvent.click(screen.getByRole('button', { name: '打开侧面板' }));
+  const picker = await screen.findByRole('button', { name: '侧边聊天模型：默认主模型（跟随主聊天）' });
+  fireEvent.click(picker);
+  const sideMenu = screen.getByRole('dialog', { name: '选择侧边聊天模型' });
+  fireEvent.click(within(sideMenu).getByRole('option', { name: '侧边模型' }));
+  fireEvent.change(screen.getByLabelText('侧边聊天消息输入'), { target: { value: '单独聊聊' } });
+  fireEvent.click(screen.getByRole('button', { name: '发送侧边消息' }));
+  const posts = () => requests.filter((request) => request.method === 'POST' && request.url.startsWith('/api/threads'));
+  await waitFor(() => assert.equal(posts().length, 2));
+  assert.deepEqual(posts().map(({ url, body }) => [url, body?.model, body?.sideChat]), [
+    ['/api/threads', 'side-model', true], ['/api/threads/new-thread/messages', 'side-model', undefined],
+  ]);
+  assert.match(screen.getByRole('button', { name: /模型与推理强度：/ }).getAttribute('aria-label') || '', /默认主模型/);
 });
 
 test('side chat keeps the draft and never falls back to a blank thread on fork failure', async () => {

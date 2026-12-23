@@ -16,6 +16,7 @@ type ThreadLoad = { generation: number; promise: Promise<ThreadDetail> };
 type SidebarStatusSnapshot = ThreadStatusSummary;
 const MAX_THREADS = 40;
 const SIDE_CHAT_SOURCE = 'mac_chat_side';
+const SIDE_CHAT_BOUNDARY = 'This is an independent side conversation. Everything before this message belongs to the parent conversation and is historical reference. Do not continue or redo any request, plan, tool action, or unfinished work from the parent conversation unless a new user message in this side conversation explicitly asks for it. Respond only to requests made after this boundary.';
 // Together with the 40 cached threads, replay stays below the SSE pending-frame limit.
 const MAX_DELETED_THREADS = 64;
 const MAX_TEXT = 4_000;
@@ -23,6 +24,8 @@ const MAX_PAGES = 100;
 const MAX_APPROVALS = 16;
 const MAX_APPROVAL_ACTION_CHARS = 8_000;
 const MAX_HISTORY_ITEM_PAGES = 200;
+const MAX_SOURCE_ITEM_PAGES = 30;
+const MAX_TURN_SOURCE_URLS = 50;
 const MAX_ATTACHMENT_RPC_BYTES = MAX_ATTACHMENT_BYTES * 2 + 256 * 1024;
 const MAX_MODEL_PAGES = 50;
 const MAX_QUEUED_MESSAGES = 10;
@@ -249,7 +252,7 @@ export class CodexBridge extends EventEmitter {
     }
     if (selection.model !== undefined && selection.effort === undefined && fallback?.effort) {
       const model = this.modelCatalog.get(selection.model);
-      if (model && !model.supportedReasoningEfforts.some((entry) => entry.reasoningEffort === fallback.effort)) {
+      if (model?.supportedReasoningEfforts.length && !model.supportedReasoningEfforts.some((entry) => entry.reasoningEffort === fallback.effort)) {
         throw Object.assign(new Error('The selected model does not support the thread reasoning effort; choose a supported effort.'), { statusCode: 400 });
       }
     }
@@ -599,10 +602,21 @@ export class CodexBridge extends EventEmitter {
     this.assertThreadAvailable(threadId);
     const peer = this.rpc();
     const generation = this.connectionGeneration;
-    // Fork the native history, including context outside the web display window.
-    // Never resume or change the writer of the source thread.
+    const lastTurnId = await this.lastCompletedSourceTurn(threadId, peer, generation);
+    if (!lastTurnId) {
+      const source = asRecord(asRecord(await peer.request('thread/read', { threadId, includeTurns: false })).thread);
+      this.assertCurrentConnection(peer, generation);
+      this.assertThreadAvailable(threadId);
+      if (source.id !== threadId || typeof source.cwd !== 'string' || !source.cwd) {
+        throw new Error('Codex returned invalid source thread metadata');
+      }
+      // There is no completed context to copy. Start in the same project.
+      return this.createThread(source.cwd, permissionMode, {}, true);
+    }
+    // Pin the native history to a completed turn even if another client starts
+    // a new turn between the history read and the fork.
     const response = asRecord(await peer.request('thread/fork', {
-      threadId, threadSource: SIDE_CHAT_SOURCE, excludeTurns: true, ...threadPolicy(permissionMode),
+      threadId, lastTurnId, threadSource: SIDE_CHAT_SOURCE, excludeTurns: true, ...threadPolicy(permissionMode),
     }));
     this.assertCurrentConnection(peer, generation);
     const raw = asRecord(response.thread);
@@ -611,6 +625,11 @@ export class CodexBridge extends EventEmitter {
     }
     this.assertId(raw.id, 'fork id');
     this.assertThreadAvailable(raw.id);
+    await peer.request('thread/inject_items', {
+      threadId: raw.id,
+      items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: SIDE_CHAT_BOUNDARY }] }],
+    });
+    this.assertCurrentConnection(peer, generation);
     const thread = this.emptyThread(raw, response.cwd ?? this.config.cwd);
     thread.sideChat = true;
     this.assertAbsolutePath(thread.cwd, 'cwd');
@@ -628,6 +647,36 @@ export class CodexBridge extends EventEmitter {
     return webThreadSnapshot(thread);
   }
 
+  private async lastCompletedSourceTurn(threadId: string, peer: JsonRpcPeer, generation: number): Promise<string | undefined> {
+    let cursor: string | null = null;
+    const seenCursors = new Set<string>();
+    for (let page = 0; page < MAX_PAGES; page++) {
+      let value: unknown;
+      try {
+        value = await peer.request('thread/turns/list', { threadId, cursor, limit: 10, sortDirection: 'desc', itemsView: 'notLoaded' });
+      } catch (error) {
+        if (!cursor && isMissingThreadRollout(error, threadId)) return undefined;
+        this.throwSafeHistoryError(error);
+      }
+      this.assertCurrentConnection(peer, generation);
+      this.assertThreadAvailable(threadId);
+      const response = asRecord(value);
+      if (!Array.isArray(response.data)) throw new Error('Codex returned an invalid thread history page');
+      for (const entry of response.data) {
+        const turn = asRecord(entry);
+        const state = typeof turn.status === 'string' ? turn.status : asRecord(turn.status).type;
+        if (state !== 'completed' && state !== 'complete') continue;
+        if (typeof turn.id !== 'string' || !turn.id) throw new Error('Codex returned an invalid completed turn');
+        return turn.id;
+      }
+      cursor = typeof response.nextCursor === 'string' && response.nextCursor ? response.nextCursor : null;
+      if (!cursor) return undefined;
+      if (seenCursors.has(cursor)) throw new Error('Codex returned a repeated turn cursor');
+      seenCursors.add(cursor);
+    }
+    throw new Error('Could not find a completed source turn within the history limit');
+  }
+
   async getThread(threadId: string, requestedMode?: PermissionMode, refreshActivity = false): Promise<ThreadDetail> {
     if (refreshActivity && this.threads.has(threadId)) {
       await this.refreshThreadActivity(threadId);
@@ -636,6 +685,53 @@ export class CodexBridge extends EventEmitter {
     const cached = this.threads.get(threadId);
     const refreshSharedSubscription = this.sharedConnection && Boolean(cached) && this.threadPeers.get(threadId) !== this.peer;
     return webThreadSnapshot(await this.loadThread(threadId, requestedMode, false, refreshSharedSubscription));
+  }
+
+  async getTurnSources(threadId: string, turnId: string, messageId: string): Promise<{ urls: string[]; truncated: boolean }> {
+    this.assertId(threadId, 'thread id');
+    this.assertId(turnId, 'turn id');
+    this.assertId(messageId, 'message id');
+    const thread = this.requireThread(threadId);
+    if (!thread.messages.some((message) => message.id === messageId && message.turnId === turnId
+      && message.role === 'assistant' && message.text.includes('cite'))) {
+      throw Object.assign(new Error('未找到带引用的助手消息。'), { statusCode: 404 });
+    }
+    const peer = this.rpc();
+    const generation = this.connectionGeneration;
+    const urls = new Set<string>();
+    const cursors = new Set<string>();
+    let cursor: string | null = null;
+    for (let page = 0; page < MAX_SOURCE_ITEM_PAGES; page++) {
+      let value: unknown;
+      try {
+        value = await peer.request('thread/items/list', { threadId, turnId, cursor, limit: 100, sortDirection: 'desc' });
+      } catch (error) { this.throwSafeHistoryError(error); }
+      this.assertCurrentConnection(peer, generation);
+      this.assertThreadAvailable(threadId);
+      const result = asRecord(value);
+      if (!Array.isArray(result.data)) throw new Error('Codex returned an invalid source history page');
+      for (const entry of result.data) {
+        const item = asRecord(asRecord(entry).item);
+        if (item.type !== 'webSearch') continue;
+        const action = asRecord(item.action);
+        const candidates = [action.url, ...(Array.isArray(item.results) ? item.results.map((result: unknown) => asRecord(result).url) : [])];
+        for (const candidate of candidates) {
+          if (typeof candidate !== 'string' || candidate.length > 4096) continue;
+          try {
+            const url = new URL(candidate);
+            if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
+            urls.add(url.href);
+            if (urls.size >= MAX_TURN_SOURCE_URLS) return { urls: [...urls], truncated: true };
+          } catch { /* Ignore invalid URLs returned by the source tool. */ }
+        }
+      }
+      const next = typeof result.nextCursor === 'string' && result.nextCursor ? result.nextCursor : null;
+      if (!next) return { urls: [...urls], truncated: false };
+      if (cursors.has(next)) throw new Error('Codex returned a repeated source history cursor');
+      cursors.add(next);
+      cursor = next;
+    }
+    return { urls: [...urls], truncated: true };
   }
 
   /** Recheck the latest turn without resuming a session or submitting work. */
@@ -862,7 +958,8 @@ export class CodexBridge extends EventEmitter {
       this.assertThreadWritable(thread);
       if (thread.activeTurnId || thread.approvals.length) throw Object.assign(new Error('This thread has an active turn or pending approval'), { statusCode: 409 });
       const effectiveModel = selected.model ?? thread.model;
-      const effectiveEffort = selected.effort ?? thread.effort;
+      const supportsEffort = !effectiveModel || this.modelCatalog.get(effectiveModel)?.supportedReasoningEfforts.length !== 0;
+      const effectiveEffort = supportsEffort ? selected.effort ?? thread.effort : undefined;
       thread.error = undefined;
       const uploaded = attachments.map(({ id, name, size, mimeType, kind }) => ({ id, name, size, mimeType, kind }));
       const submittedMessage: ChatMessage = { id: `pending-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, role: 'user', text: trimmed, status: 'completed', ...(uploaded.length ? { attachments: uploaded } : {}) };
@@ -920,7 +1017,7 @@ export class CodexBridge extends EventEmitter {
       if (typeof turn.id !== 'string') throw new Error('Codex returned an invalid turn response');
       thread.permissionMode = permissionMode;
       if (selected.model !== undefined) thread.model = selected.model;
-      if (selected.effort !== undefined) thread.effort = selected.effort;
+      if (selected.effort !== undefined || !supportsEffort) thread.effort = effectiveEffort;
       if (!this.completedTurns.has(turnKey(threadId, turn.id))) {
         thread.activeTurnId = turn.id;
         thread.lastTurnStatus = undefined;

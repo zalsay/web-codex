@@ -1,8 +1,11 @@
-import { ArrowClockwise, ArrowLeft, CaretDown, ChatCircleDots, CircleNotch, File as FileIcon, FolderSimple, X } from '@phosphor-icons/react';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowClockwise, ArrowLeft, CaretDown, ChatCircleDots, CircleNotch, File as FileIcon, FolderSimple, MagnifyingGlass, Plus, TerminalWindow, X } from '@phosphor-icons/react';
+import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ConnectionStatus, ThreadDetail, WorkspaceDirectory, WorkspaceEntry, WorkspaceFile } from '../shared/protocol';
 
-export type PanelTab = 'side' | 'files';
+const WorkspaceTerminal = lazy(() => import('./WorkspaceTerminal'));
+
+export type PanelTab = 'home' | 'side' | 'files' | 'terminal';
+const TAB_TITLES: Record<PanelTab, string> = { home: '新标签页', side: '侧边聊天', files: '文件', terminal: '终端' };
 type DirectoryState = { status: 'loading' | 'loaded' | 'error'; directory?: WorkspaceDirectory; error?: string };
 const MAX_DIRECTORY_CACHE_ENTRIES = 64;
 const MAX_TREE_DEPTH = 8;
@@ -84,6 +87,7 @@ type WorkspacePanelProps = {
   selectedId: string | null;
   selectedThread: ThreadDetail | null;
   status: ConnectionStatus | null;
+  theme: 'light' | 'dark';
   overlay: boolean;
   panelRef: React.RefObject<HTMLElement | null>;
   onClose: () => void;
@@ -108,6 +112,7 @@ export default function WorkspacePanel({
   selectedId,
   selectedThread,
   status,
+  theme,
   overlay,
   panelRef,
   onClose,
@@ -117,6 +122,25 @@ export default function WorkspacePanel({
   const { width, handle } = usePanelWidth(overlay);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const tabButtonRefs = useRef<Partial<Record<PanelTab, HTMLButtonElement | null>>>({});
+  const [openTabs, setOpenTabs] = useState<PanelTab[]>(() => [tab]);
+  const [search, setSearch] = useState('');
+  useEffect(() => setOpenTabs((current) => current.includes(tab) ? current : [...current, tab]), [tab]);
+
+  function openTab(next: PanelTab) {
+    setOpenTabs((current) => current.includes(next) ? current : [...current, next]);
+    setTab(next);
+  }
+
+  function closeTab(closed: PanelTab) {
+    const remaining = openTabs.filter((item) => item !== closed);
+    if (!remaining.length) {
+      setOpenTabs(['home']);
+      setTab('home');
+      return;
+    }
+    setOpenTabs(remaining);
+    if (tab === closed) setTab(remaining[Math.min(openTabs.indexOf(closed), remaining.length - 1)]!);
+  }
 
   const [directoryStates, setDirectoryStates] = useState<Record<string, DirectoryState>>({});
   const directoryStatesRef = useRef(directoryStates);
@@ -233,6 +257,7 @@ export default function WorkspacePanel({
     closeButtonRef.current?.focus();
     function handleKey(event: KeyboardEvent) {
       if (event.key === 'Escape') {
+        if (event.defaultPrevented) return;
         event.preventDefault();
         onClose();
         return;
@@ -338,23 +363,53 @@ export default function WorkspacePanel({
         <div className="workspace-tabs" role="tablist" aria-label="侧面板内容" onKeyDown={(event) => {
           const current = event.target instanceof HTMLElement ? event.target.dataset.workspaceTab as PanelTab | undefined : undefined;
           if (!current) return;
-          const order: PanelTab[] = ['side', 'files'];
-          const index = order.indexOf(current);
-          const nextIndex = event.key === 'ArrowRight' ? (index + 1) % order.length
-            : event.key === 'ArrowLeft' ? (index + order.length - 1) % order.length
-              : event.key === 'Home' ? 0
-                : event.key === 'End' ? order.length - 1 : -1;
+          const index = openTabs.indexOf(current);
+          const nextIndex = event.key === 'ArrowRight' ? (index + 1) % openTabs.length
+            : event.key === 'ArrowLeft' ? (index + openTabs.length - 1) % openTabs.length
+              : event.key === 'Home' ? 0 : event.key === 'End' ? openTabs.length - 1 : -1;
           if (nextIndex < 0) return;
           event.preventDefault();
-          const next = order[nextIndex]!;
+          const next = openTabs[nextIndex]!;
           setTab(next);
           tabButtonRefs.current[next]?.focus();
         }}>
-          <button ref={(element) => { tabButtonRefs.current.side = element; }} type="button" id="workspace-side-tab" data-workspace-tab="side" role="tab" tabIndex={tab === 'side' ? 0 : -1} aria-selected={tab === 'side'} aria-controls="workspace-side-panel" className={tab === 'side' ? 'is-selected' : ''} onClick={() => setTab('side')}><ChatCircleDots size={16} />侧边聊天</button>
-          <button ref={(element) => { tabButtonRefs.current.files = element; }} type="button" id="workspace-files-tab" data-workspace-tab="files" role="tab" tabIndex={tab === 'files' ? 0 : -1} aria-selected={tab === 'files'} aria-controls="workspace-files-panel" className={tab === 'files' ? 'is-selected' : ''} onClick={() => setTab('files')}><FolderSimple size={16} />文件</button>
+          {openTabs.map((item) => <div className={`workspace-tab ${tab === item ? 'is-selected' : ''}`} key={item}>
+            <button ref={(element) => { tabButtonRefs.current[item] = element; }} type="button"
+              id={`workspace-${item}-tab`} data-workspace-tab={item} role="tab" tabIndex={tab === item ? 0 : -1}
+              aria-selected={tab === item} aria-controls={`workspace-${item}-panel`} onClick={() => setTab(item)}>
+              {item === 'home' && <Plus size={15} />}<span>{TAB_TITLES[item]}</span>
+            </button>
+            <button type="button" className="workspace-tab-close" aria-label={`关闭${TAB_TITLES[item]}标签页`} onClick={() => closeTab(item)}><X size={13} /></button>
+          </div>)}
+          <button type="button" className="workspace-new-tab" aria-label="新建标签页" title="新建标签页" onClick={() => openTab('home')}><Plus size={17} /></button>
         </div>
         <button ref={closeButtonRef} className="icon-button workspace-close" type="button" aria-label="关闭侧面板" title="关闭侧面板" onClick={onClose}><X size={18} /></button>
       </header>
+
+      <section id="workspace-home-panel" className="workspace-content workspace-home" role="tabpanel" aria-labelledby="workspace-home-tab" hidden={tab !== 'home'}>
+        <div className="workspace-home-content">
+          <form className="workspace-home-search" onSubmit={(event) => {
+            event.preventDefault();
+            const value = search.trim();
+            if (!value) return;
+            if (/^https?:\/\//i.test(value)) {
+              window.open(value, '_blank', 'noopener,noreferrer');
+            } else {
+              openTab('files');
+              void requestFile(value);
+            }
+          }}>
+            <MagnifyingGlass size={16} />
+            <input value={search} onChange={(event) => setSearch(event.target.value)} aria-label="打开文件路径或输入 URL" placeholder="打开文件路径或输入 URL" />
+          </form>
+          <div className="workspace-home-label">打开</div>
+          <div className="workspace-home-cards">
+            <button type="button" onClick={() => openTab('files')}><FolderSimple size={19} /><span>文件</span></button>
+            <button type="button" onClick={() => openTab('side')}><ChatCircleDots size={19} /><span>侧边聊天</span></button>
+            <button type="button" onClick={() => openTab('terminal')}><TerminalWindow size={19} /><span>终端</span></button>
+          </div>
+        </div>
+      </section>
 
       <section id="workspace-side-panel" className="workspace-content side-chat" role="tabpanel" aria-labelledby="workspace-side-tab" hidden={tab !== 'side'}>
         {tab === 'side' && sideChat}
@@ -379,6 +434,11 @@ export default function WorkspacePanel({
           <button type="button" className="icon-button workspace-refresh" aria-label="刷新文件树" title="刷新文件树" onClick={refreshFiles} disabled={!fileSessionReady}><ArrowClockwise size={17} /></button>
         </>}
       </section>
+      {openTabs.includes('terminal') && <section id="workspace-terminal-panel" className="workspace-content" role="tabpanel" aria-labelledby="workspace-terminal-tab" hidden={tab !== 'terminal'}>
+        {!selectedId || !selectedThread ? <div className="workspace-empty-state">请选择并加载一个主会话。</div>
+          : filesUnavailable || !status?.connected ? <div className="workspace-empty-state">终端需要本机 Codex 连接。</div>
+            : <Suspense fallback={<div className="workspace-state">正在打开终端…</div>}><WorkspaceTerminal key={`${selectedId}:${selectedThread.cwd}`} threadId={selectedId} active={tab === 'terminal'} theme={theme} /></Suspense>}
+      </section>}
       {handle}
     </aside>
   </>;
